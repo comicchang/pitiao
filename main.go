@@ -97,9 +97,28 @@ func newManager() *approvalManager {
 	}
 }
 
+var (
+	tgPollClient = &http.Client{Timeout: 35 * time.Second}
+	tgAPIClient  = &http.Client{Timeout: 15 * time.Second}
+)
+
+const (
+	maxRPCBodyBytes   = 64 << 10
+	requestRetainTime = 15 * time.Minute
+)
+
 func (m *approvalManager) add(r *approvalReq) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now()
+	for id, old := range m.requests {
+		old.mu.Lock()
+		fin := old.finalized
+		old.mu.Unlock()
+		if fin && now.Sub(old.CreatedAt) > requestRetainTime {
+			delete(m.requests, id)
+		}
+	}
 	m.requests[r.ID] = r
 }
 
@@ -253,6 +272,7 @@ func runRPCServer(socketPath, baseURL string, allowedChatID int64, mgr *approval
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxRPCBodyBytes)
 		var body rpcRequestBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "bad json", http.StatusBadRequest)
@@ -268,9 +288,16 @@ func runRPCServer(socketPath, baseURL string, allowedChatID int64, mgr *approval
 			http.Error(w, "cmd required", http.StatusBadRequest)
 			return
 		}
+		keyHint := strings.TrimSpace(body.KeyHint)
+		if !isSafeKeyHint(keyHint) {
+			http.Error(w, "invalid key_hint", http.StatusBadRequest)
+			return
+		}
 		timeout := body.TimeoutSecond
 		if timeout <= 0 {
 			timeout = 60
+		} else if timeout > 600 {
+			timeout = 600
 		}
 		if mgr.hasValidGrant(kind) {
 			reqID := shortID(kind)
@@ -340,6 +367,7 @@ func runRPCServer(socketPath, baseURL string, allowedChatID int64, mgr *approval
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxRPCBodyBytes)
 		var body rpcWaitBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "bad json", http.StatusBadRequest)
@@ -358,6 +386,8 @@ func runRPCServer(socketPath, baseURL string, allowedChatID int64, mgr *approval
 		waitSec := body.TimeoutSecond
 		if waitSec <= 0 {
 			waitSec = 90
+		} else if waitSec > 660 {
+			waitSec = 660
 		}
 
 		req.mu.Lock()
@@ -381,7 +411,10 @@ func runRPCServer(socketPath, baseURL string, allowedChatID int64, mgr *approval
 		}
 	})
 
-	server := &http.Server{Handler: mux}
+	server := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		log.Fatalf("监听 unix socket 失败: %v", err)
@@ -709,14 +742,29 @@ func handleUnlockCommand(baseURL string, chatID int64, mgr *approvalManager, key
 	return nil
 }
 
+func isSafeKeyHint(hint string) bool {
+	if hint == "" {
+		return true
+	}
+	if len(hint) > 128 || strings.HasPrefix(hint, "-") {
+		return false
+	}
+	for _, r := range hint {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func getUpdates(baseURL string, offset int64) ([]Update, int64, error) {
 	url := fmt.Sprintf("%s/getUpdates?timeout=25&offset=%d", baseURL, offset)
-	resp, err := http.Get(url)
+	resp, err := tgPollClient.Get(url)
 	if err != nil {
 		return nil, offset, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, offset, err
 	}
@@ -740,25 +788,31 @@ func getUpdates(baseURL string, offset int64) ([]Update, int64, error) {
 }
 
 func unlockKey(passphrase, keyHint string) (bool, error) {
-	// 第一步：验证密码正确性（使用 gpg --sign）
+	keyHint = strings.TrimSpace(keyHint)
+	if !isSafeKeyHint(keyHint) {
+		return false, errors.New("invalid key_hint")
+	}
+	// 第一步：验证密码正确性（使用 gpg --sign + --passphrase-fd 0 经 stdin 传递，绝不出现在命令行 argv）
 	probe, err := os.CreateTemp("", "gpg-unlock-probe-*.txt")
 	if err != nil {
 		return false, err
 	}
 	probePath := probe.Name()
 	if _, err := probe.WriteString("unlock probe\n"); err != nil {
+		_ = probe.Close()
 		_ = os.Remove(probePath)
 		return false, err
 	}
 	_ = probe.Close()
 	defer os.Remove(probePath)
 
-	args := []string{"--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", passphrase}
-	if strings.TrimSpace(keyHint) != "" {
+	args := []string{"--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-fd", "0"}
+	if keyHint != "" {
 		args = append(args, "--local-user", keyHint)
 	}
-	args = append(args, "--output", "/dev/null", "--sign", probePath)
+	args = append(args, "--output", "/dev/null", "--sign", "--", probePath)
 	cmd := exec.Command("gpg", args...)
+	cmd.Stdin = strings.NewReader(passphrase + "\n")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return false, fmt.Errorf("gpg 解锁失败: %s", strings.TrimSpace(string(out)))
@@ -767,9 +821,9 @@ func unlockKey(passphrase, keyHint string) (bool, error) {
 	// 第二步：将密码预设到 GPG agent 缓存
 	// 获取目标密钥的所有 keygrip（主密钥和所有子密钥）
 	var keyInfoCmd *exec.Cmd
-	if strings.TrimSpace(keyHint) != "" {
-		// 如果指定了 key_hint，只获取该密钥的 keygrip
-		keyInfoCmd = exec.Command("gpg", "--with-keygrip", "--list-secret-keys", keyHint)
+	if keyHint != "" {
+		// 如果指定了 key_hint，只获取该密钥的 keygrip（使用 -- 隔离参数）
+		keyInfoCmd = exec.Command("gpg", "--with-keygrip", "--list-secret-keys", "--", keyHint)
 	} else {
 		// 否则获取默认密钥的 keygrip
 		keyInfoCmd = exec.Command("gpg", "--with-keygrip", "--list-secret-keys")
@@ -903,13 +957,13 @@ func postJSON(url string, payload map[string]any) error {
 	if err != nil {
 		return err
 	}
-	resp, err := http.Post(url, "application/json", bytes.NewReader(b))
+	resp, err := tgAPIClient.Post(url, "application/json", bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("POST %s 状态码=%d body=%s", url, resp.StatusCode, string(body))
 	}
 	return nil
@@ -920,12 +974,12 @@ func postJSONRead(url string, payload map[string]any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.Post(url, "application/json", bytes.NewReader(b))
+	resp, err := tgAPIClient.Post(url, "application/json", bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, err
 	}

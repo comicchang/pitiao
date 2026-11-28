@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
-# 中文注释：只读命令直接放行，不做审批。
-if [ "${1:-}" = "--version" ] || [ "${1:-}" = "--list-keys" ] || [ "${1:-}" = "--list-secret-keys" ]; then
+# 中文注释：仅单参数只读命令直接放行，不做审批（防止 --list-keys 混带签名/解密参数绕过）。
+if [ "$#" -eq 1 ] && { [ "$1" = "--version" ] || [ "$1" = "--list-keys" ] || [ "$1" = "--list-secret-keys" ]; }; then
   exec /usr/bin/gpg "$@"
 fi
 
@@ -13,7 +13,7 @@ UNLOCK_KEY_HINT="${GPG_UNLOCK_KEY_HINT:-}"
 CMD_DISPLAY="gpg $*"
 
 json_escape() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+  printf '%s' "$1" | tr '\r\n\t' '   ' | tr -cd '\040-\176\200-\377' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
 cmd_escaped="$(json_escape "$CMD_DISPLAY")"

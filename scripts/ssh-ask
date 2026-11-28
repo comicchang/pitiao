@@ -6,7 +6,7 @@ TIMEOUT="${GPG_APPROVAL_TIMEOUT:-60}"
 CMD_DISPLAY="ssh $*"
 
 json_escape() {
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+  printf '%s' "$1" | tr '\r\n\t' '   ' | tr -cd '\040-\176\200-\377' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
 cmd_escaped="$(json_escape "$CMD_DISPLAY")"
