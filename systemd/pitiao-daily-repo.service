@@ -1,9 +1,0 @@
-[Unit]
-Description=PiTiao Daily 09:00 Arch Repo Signing Trigger
-After=pitiao.service
-
-[Service]
-Type=oneshot
-EnvironmentFile=%h/.config/pitiao/env
-TimeoutStartSec=2820
-ExecStart=/bin/sh -c 'if [ -z "$$REPO_INCOMING_DIR" ] || [ ! -d "$$REPO_INCOMING_DIR" ]; then exit 0; fi; i=0; while [ "$$i" -lt 12 ]; do set -- "$$REPO_INCOMING_DIR"/.syncthing.*; if [ ! -e "$$1" ]; then break; fi; sleep 5; i=$$((i+1)); done; set -- "$$REPO_INCOMING_DIR"/.syncthing.*; if [ -e "$$1" ]; then echo "Syncthing transfer still active after 60s; skipping." >&2; exit 1; fi; set -- "$$REPO_INCOMING_DIR"/*.pkg.tar.zst; if [ ! -e "$$1" ]; then echo "No incoming packages; skipping daily repo approval."; exit 0; fi; if [ -n "$$RPC_SOCKET_PATH" ] && [ -z "$$GATEWAY_SOCKET" ]; then export GATEWAY_SOCKET="$$RPC_SOCKET_PATH"; fi; exec %h/.local/bin/approve-repo --requester daily-0900 --timeout 1800'
