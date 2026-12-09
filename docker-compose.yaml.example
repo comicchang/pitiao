@@ -1,21 +1,24 @@
+# Example: running an untrusted AI Agent container alongside a host-side openclaw-secure-gateway.
+#
+# Recommended topology:
+#   - Run openclaw-secure-gateway on the trusted host (via systemd user service) where your
+#     locked ~/.gnupg keyring lives.
+#   - Mount ONLY the gated runtime sockets into the untrusted agent container.
+#   - NEVER mount ~/.gnupg, ~/.ssh, or the real S.gpg-agent.ssh socket into the agent container.
+
 services:
-  gpg-approval-bot:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: ${BOT_IMAGE_NAME}
-    env_file:
-      - .env
+  agent:
+    image: alpine:latest
+    command: ["sleep", "infinity"]
     environment:
-      APPROVAL_SOCKET: ${BOT_APPROVAL_SOCKET}
-      HOME: ${BOT_HOME_DIR}
-      GNUPGHOME: ${BOT_GNUPG_DIR}
-      SSH_AUTH_SOCK: ${BOT_SSH_AUTH_SOCK}
+      # Points ssh/git directly to the host gateway's gated SSH_AUTH_SOCK proxy.
+      SSH_AUTH_SOCK: /run/openclaw-gw/ssh-agent.sock
+      # Points remote-gpg-sign to the host gateway's local Unix RPC socket.
+      GATEWAY_SOCKET: /run/openclaw-gw/rpc.sock
     volumes:
-      - ${HOST_APPROVAL_RPC_DIR}:${BOT_APPROVAL_RPC_DIR}
-      - ${HOST_GNUPG_DIR}:${BOT_GNUPG_DIR}
-      - ${HOST_GPG_AGENT_DIR}/S.gpg-agent:${BOT_GNUPG_DIR}/S.gpg-agent
-      - ${HOST_GPG_AGENT_DIR}/S.gpg-agent.extra:${BOT_GNUPG_DIR}/S.gpg-agent.extra
-      - ${HOST_GPG_AGENT_DIR}/S.gpg-agent.browser:${BOT_GNUPG_DIR}/S.gpg-agent.browser
-      - ${HOST_GPG_AGENT_DIR}/S.gpg-agent.ssh:${BOT_GNUPG_DIR}/S.gpg-agent.ssh
-    restart: unless-stopped
+      - /run/user/1000/openclaw-secure-gateway:/run/openclaw-gw
+      - ./scripts/remote-gpg-sign:/usr/local/bin/remote-gpg-sign:ro
+      - ./scripts/remote-ssh-agent:/usr/local/bin/remote-ssh-agent:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true

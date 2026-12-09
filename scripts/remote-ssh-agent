@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""
+remote-ssh-agent — Gated OpenSSH Agent proxy backed by openclaw-secure-gateway.
+
+Exposes a local Unix SSH_AUTH_SOCK that forwards:
+  - SSH_AGENTC_REQUEST_IDENTITIES (11) -> GET /v1/ssh-agent/identities
+  - SSH_AGENTC_SIGN_REQUEST       (13) -> POST /v1/ssh-agent/sign + /v1/wait
+All key-mutation requests return SSH_AGENT_FAILURE (5).
+
+Usage:
+  remote-ssh-agent -- ssh user@host
+  remote-ssh-agent -- git push
+  remote-ssh-agent --socket /tmp/gw-ssh.sock
+  remote-ssh-agent --list
+"""
+
+import argparse
+import base64
+import getpass
+import http.client
+import json
+import os
+import signal
+import socket
+import socketserver
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+
+SSH_AGENT_FAILURE = 5
+SSH_AGENTC_REQUEST_IDENTITIES = 11
+SSH_AGENT_IDENTITIES_ANSWER = 12
+SSH_AGENTC_SIGN_REQUEST = 13
+SSH_AGENT_SIGN_RESPONSE = 14
+MAX_AGENT_FRAME = 256 * 1024
+
+
+def load_env_file(path):
+    values = {}
+    if not path or not os.path.isfile(path):
+        return values
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            values[k] = v
+    return values
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._sock_path)
+        self.sock = sock
+
+
+class SNIHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, connect_host, port, sni_host, timeout=30, context=None):
+        super().__init__(connect_host, port, timeout=timeout, context=context)
+        self._sni_host = sni_host
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+
+
+class GatewayClient:
+    def __init__(self, config_path=None):
+        cfg_file = config_path or os.environ.get(
+            "GATEWAY_CONFIG",
+            os.path.expanduser("~/.config/openclaw-secure-gateway/client.env"),
+        )
+        file_env = load_env_file(cfg_file)
+
+        def get(key, default=""):
+            return os.environ.get(key, file_env.get(key, default)).strip()
+
+        self.url = get("GATEWAY_URL")
+        self.host_override = get("GATEWAY_HOST")
+        self.token = get("GATEWAY_TOKEN")
+        self.socket_path = get("GATEWAY_SOCKET")
+        self.insecure = get("GATEWAY_INSECURE") in ("1", "true", "yes")
+
+        if not self.url and not self.socket_path:
+            runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+            default_sock = os.path.join(runtime_dir, "openclaw-secure-gateway", "rpc.sock")
+            if os.path.exists(default_sock):
+                self.socket_path = default_sock
+            else:
+                raise RuntimeError(
+                    "Gateway not configured. Set GATEWAY_URL + GATEWAY_TOKEN "
+                    "(or create ~/.config/openclaw-secure-gateway/client.env)."
+                )
+
+        if self.url.startswith("unix://"):
+            self.socket_path = self.url[len("unix://"):]
+            self.url = ""
+
+    def request(self, method, path, body=None, timeout=30):
+        headers = {"Accept": "application/json"}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        if self.socket_path:
+            conn = UnixHTTPConnection(self.socket_path, timeout=timeout)
+            host_header = "localhost"
+        else:
+            parsed = urllib.parse.urlparse(self.url)
+            if parsed.scheme != "https":
+                raise RuntimeError(f"GATEWAY_URL must use https:// or unix:// (got {self.url!r})")
+            if not self.token:
+                raise RuntimeError("GATEWAY_TOKEN is required when using HTTPS GATEWAY_URL")
+            sni_host = parsed.hostname
+            port = parsed.port or 443
+            connect_host = self.host_override or sni_host
+            ctx = ssl.create_default_context()
+            if self.insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            conn = SNIHTTPSConnection(connect_host, port, sni_host, timeout=timeout, context=ctx)
+            host_header = f"{sni_host}:{port}" if parsed.port else sni_host
+            headers["Authorization"] = f"Bearer {self.token}"
+
+        headers["Host"] = host_header
+        try:
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            data = {"raw": raw.decode("utf-8", errors="replace")}
+
+        if resp.status >= 400:
+            err = data.get("error") or data.get("raw") or f"HTTP {resp.status}"
+            raise RuntimeError(f"gateway {method} {path} failed ({resp.status}): {err}")
+        return data
+
+
+def pack_ssh_string(data):
+    return struct.pack(">I", len(data)) + data
+
+
+def unpack_ssh_string(buf, offset=0):
+    if offset + 4 > len(buf):
+        raise ValueError("truncated ssh string length")
+    (length,) = struct.unpack(">I", buf[offset : offset + 4])
+    end = offset + 4 + length
+    if end > len(buf):
+        raise ValueError("truncated ssh string body")
+    return buf[offset + 4 : end], end
+
+
+def recv_exact(sock, n):
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_agent_frame(sock):
+    hdr = recv_exact(sock, 4)
+    if hdr is None:
+        return None, None
+    (length,) = struct.unpack(">I", hdr)
+    if length < 1 or length > MAX_AGENT_FRAME:
+        raise ValueError(f"invalid ssh-agent frame size: {length}")
+    body = recv_exact(sock, length)
+    if body is None:
+        return None, None
+    return body[0], body[1:]
+
+
+def write_agent_frame(sock, msg_type, payload=b""):
+    frame = struct.pack(">IB", 1 + len(payload), msg_type) + payload
+    sock.sendall(frame)
+
+
+def build_identities_answer(identities):
+    parts = [struct.pack(">I", len(identities))]
+    for item in identities:
+        blob = base64.b64decode(item["key_blob_base64"])
+        comment = (item.get("comment") or "").encode("utf-8")
+        parts.append(pack_ssh_string(blob))
+        parts.append(pack_ssh_string(comment))
+    return b"".join(parts)
+
+
+def parse_sign_request(payload):
+    key_blob, off = unpack_ssh_string(payload, 0)
+    data, off = unpack_ssh_string(payload, off)
+    flags = 0
+    if off + 4 <= len(payload):
+        (flags,) = struct.unpack(">I", payload[off : off + 4])
+    return key_blob, data, flags
+
+
+def format_public_key_line(item):
+    blob = base64.b64decode(item["key_blob_base64"])
+    key_type, _ = unpack_ssh_string(blob, 0)
+    comment = item.get("comment") or item.get("fingerprint") or ""
+    return f"{key_type.decode('ascii', errors='replace')} {item['key_blob_base64']} {comment}".strip()
+
+
+class ThreadingUnixAgentServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, client, requester, context, timeout):
+        self.gw_client = client
+        self.requester = requester
+        self.context = context
+        self.approval_timeout = timeout
+        super().__init__(server_address, AgentRequestHandler)
+
+
+class AgentRequestHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        srv = self.server
+        while True:
+            try:
+                msg_type, payload = read_agent_frame(self.request)
+            except Exception:
+                return
+            if msg_type is None:
+                return
+
+            if msg_type == SSH_AGENTC_REQUEST_IDENTITIES:
+                try:
+                    resp = srv.gw_client.request("GET", "/v1/ssh-agent/identities", timeout=15)
+                    answer = build_identities_answer(resp.get("identities", []))
+                    write_agent_frame(self.request, SSH_AGENT_IDENTITIES_ANSWER, answer)
+                except Exception as exc:
+                    print(f"[remote-ssh-agent] identities error: {exc}", file=sys.stderr, flush=True)
+                    write_agent_frame(self.request, SSH_AGENT_FAILURE)
+                continue
+
+            if msg_type == SSH_AGENTC_SIGN_REQUEST:
+                try:
+                    key_blob, data, flags = parse_sign_request(payload)
+                    req_resp = srv.gw_client.request(
+                        "POST",
+                        "/v1/ssh-agent/sign",
+                        body={
+                            "requester": srv.requester,
+                            "context": srv.context,
+                            "key_blob_base64": base64.b64encode(key_blob).decode("ascii"),
+                            "data_base64": base64.b64encode(data).decode("ascii"),
+                            "flags": flags,
+                            "timeout_seconds": srv.approval_timeout,
+                        },
+                        timeout=30,
+                    )
+                    req_id = req_resp["request_id"]
+                    ssh_user = req_resp.get("ssh_user", "?")
+                    svc = req_resp.get("service", "?")
+                    print(
+                        f"[remote-ssh-agent] Approval requested ({req_id}) for {ssh_user} ({svc}); "
+                        "confirm in Telegram Mini App...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    wait_resp = srv.gw_client.request(
+                        "POST",
+                        "/v1/wait",
+                        body={
+                            "request_id": req_id,
+                            "timeout_seconds": srv.approval_timeout + 15,
+                        },
+                        timeout=srv.approval_timeout + 30,
+                    )
+                    if wait_resp.get("status") == "approved" and wait_resp.get("signature"):
+                        sig_blob = base64.b64decode(wait_resp["signature"])
+                        write_agent_frame(
+                            self.request,
+                            SSH_AGENT_SIGN_RESPONSE,
+                            pack_ssh_string(sig_blob),
+                        )
+                    else:
+                        status = wait_resp.get("status", "unknown")
+                        msg = wait_resp.get("message", "")
+                        print(
+                            f"[remote-ssh-agent] Sign rejected ({status}): {msg}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        write_agent_frame(self.request, SSH_AGENT_FAILURE)
+                except Exception as exc:
+                    print(f"[remote-ssh-agent] sign error: {exc}", file=sys.stderr, flush=True)
+                    write_agent_frame(self.request, SSH_AGENT_FAILURE)
+                continue
+
+            write_agent_frame(self.request, SSH_AGENT_FAILURE)
+
+
+def default_requester():
+    user = getpass.getuser()
+    host = socket.gethostname().split(".")[0]
+    return f"{user}@{host}"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="remote-ssh-agent",
+        description="Gated OpenSSH Agent proxy backed by openclaw-secure-gateway.",
+    )
+    parser.add_argument("--config", help="Path to client.env config file")
+    parser.add_argument("--socket", help="Run as a foreground proxy listening on this Unix socket path")
+    parser.add_argument("--list", action="store_true", help="List available public keys from the gateway")
+    parser.add_argument("--context", default="", help="Human-readable context shown in Telegram approval card")
+    parser.add_argument("--requester", default=default_requester(), help="Requester label (default: user@host)")
+    parser.add_argument("--timeout", type=int, default=300, help="Approval timeout in seconds (default: 300)")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
+    args = parser.parse_args(argv)
+
+    cmd = args.command
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+
+    try:
+        client = GatewayClient(config_path=args.config)
+    except Exception as exc:
+        print(f"remote-ssh-agent: {exc}", file=sys.stderr)
+        return 2
+
+    if args.list:
+        try:
+            resp = client.request("GET", "/v1/ssh-agent/identities", timeout=15)
+            for item in resp.get("identities", []):
+                print(format_public_key_line(item))
+            return 0
+        except Exception as exc:
+            print(f"remote-ssh-agent: {exc}", file=sys.stderr)
+            return 1
+
+    if args.socket:
+        sock_path = os.path.abspath(args.socket)
+        os.makedirs(os.path.dirname(sock_path), mode=0o700, exist_ok=True)
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        context = args.context or f"socket:{sock_path}"
+        server = ThreadingUnixAgentServer(sock_path, client, args.requester, context, args.timeout)
+        os.chmod(sock_path, 0o600)
+
+        def _stop(_signum, _frame):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+        print(f"SSH_AUTH_SOCK={sock_path}", flush=True)
+        try:
+            server.serve_forever()
+        finally:
+            server.server_close()
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+        return 0
+
+    if not cmd:
+        parser.print_help(sys.stderr)
+        return 2
+
+    context = args.context or " ".join(cmd)
+    tmp_dir = tempfile.mkdtemp(prefix="ocgw-", dir="/tmp")
+    os.chmod(tmp_dir, 0o700)
+    sock_path = os.path.join(tmp_dir, "a.sock")
+    server = ThreadingUnixAgentServer(sock_path, client, args.requester, context, args.timeout)
+    os.chmod(sock_path, 0o600)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    env = os.environ.copy()
+    env["SSH_AUTH_SOCK"] = sock_path
+    try:
+        proc = subprocess.run(cmd, env=env)
+        return proc.returncode
+    finally:
+        server.shutdown()
+        server.server_close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        try:
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

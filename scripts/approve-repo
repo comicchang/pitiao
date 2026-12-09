@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+approve-repo — Trigger and await Arch Linux package repository signing & publishing
+via openclaw-secure-gateway.
+"""
+
+import argparse
+import getpass
+import http.client
+import json
+import os
+import socket
+import ssl
+import sys
+import urllib.parse
+
+
+def load_env_file(path):
+    values = {}
+    if not path or not os.path.isfile(path):
+        return values
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            values[k] = v
+    return values
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._sock_path)
+        self.sock = sock
+
+
+class SNIHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, connect_host, port, sni_host, timeout=30, context=None):
+        super().__init__(connect_host, port, timeout=timeout, context=context)
+        self._sni_host = sni_host
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+
+
+class GatewayClient:
+    def __init__(self, config_path=None):
+        cfg_file = config_path or os.environ.get(
+            "GATEWAY_CONFIG",
+            os.path.expanduser("~/.config/openclaw-secure-gateway/client.env"),
+        )
+        file_env = load_env_file(cfg_file)
+
+        def get(key, default=""):
+            return os.environ.get(key, file_env.get(key, default)).strip()
+
+        self.url = get("GATEWAY_URL")
+        self.host_override = get("GATEWAY_HOST")
+        self.token = get("GATEWAY_TOKEN")
+        self.socket_path = get("GATEWAY_SOCKET")
+        self.insecure = get("GATEWAY_INSECURE") in ("1", "true", "yes")
+
+        if not self.url and not self.socket_path:
+            runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+            default_sock = os.path.join(runtime_dir, "openclaw-secure-gateway", "rpc.sock")
+            if os.path.exists(default_sock):
+                self.socket_path = default_sock
+            else:
+                raise RuntimeError(
+                    "Gateway not configured. Set GATEWAY_URL + GATEWAY_TOKEN "
+                    "(or create ~/.config/openclaw-secure-gateway/client.env)."
+                )
+
+        if self.url.startswith("unix://"):
+            self.socket_path = self.url[len("unix://"):]
+            self.url = ""
+
+    def request(self, method, path, body=None, timeout=30):
+        headers = {"Accept": "application/json"}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        if self.socket_path:
+            conn = UnixHTTPConnection(self.socket_path, timeout=timeout)
+            host_header = "localhost"
+        else:
+            parsed = urllib.parse.urlparse(self.url)
+            if parsed.scheme != "https":
+                raise RuntimeError(f"GATEWAY_URL must use https:// or unix:// (got {self.url!r})")
+            if not self.token:
+                raise RuntimeError("GATEWAY_TOKEN is required when using HTTPS GATEWAY_URL")
+            sni_host = parsed.hostname
+            port = parsed.port or 443
+            connect_host = self.host_override or sni_host
+            ctx = ssl.create_default_context()
+            if self.insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            conn = SNIHTTPSConnection(connect_host, port, sni_host, timeout=timeout, context=ctx)
+            host_header = f"{sni_host}:{port}" if parsed.port else sni_host
+            headers["Authorization"] = f"Bearer {self.token}"
+
+        headers["Host"] = host_header
+        try:
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            data = {"raw": raw.decode("utf-8", errors="replace")}
+
+        if resp.status >= 400:
+            err = data.get("error") or data.get("raw") or f"HTTP {resp.status}"
+            raise RuntimeError(f"gateway {method} {path} failed ({resp.status}): {err}")
+        return data
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="approve-repo",
+        description="Trigger and await Arch Repo package signing & publishing.",
+    )
+    parser.add_argument("--config", help="Path to client.env config file")
+    parser.add_argument(
+        "--requester",
+        default=f"{getpass.getuser()}@{socket.gethostname().split('.')[0]}",
+        help="Requester label",
+    )
+    parser.add_argument("--timeout", type=int, default=300, help="Approval timeout in seconds")
+    args = parser.parse_args(argv)
+
+    try:
+        client = GatewayClient(config_path=args.config)
+        req = client.request(
+            "POST",
+            "/v1/repo/request",
+            body={"requester": args.requester, "timeout_seconds": args.timeout},
+            timeout=30,
+        )
+        req_id = req["request_id"]
+        count = req.get("packages", 0)
+        print(
+            f"[approve-repo] Approval requested ({req_id}) for {count} package(s); "
+            "confirm in Telegram Mini App...",
+            file=sys.stderr,
+            flush=True,
+        )
+        res = client.request(
+            "POST",
+            "/v1/wait",
+            body={"request_id": req_id, "timeout_seconds": args.timeout + 15},
+            timeout=args.timeout + 30,
+        )
+    except Exception as exc:
+        print(f"approve-repo: {exc}", file=sys.stderr)
+        return 1
+
+    status = res.get("status", "unknown")
+    msg = res.get("message", "")
+    print(f"{status}: {msg}")
+    return 0 if status == "approved" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

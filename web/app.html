@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>OpenClaw Secure Gateway</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #111827);
+      --card: var(--tg-theme-secondary-bg-color, #1f2937);
+      --text: var(--tg-theme-text-color, #f3f4f6);
+      --hint: var(--tg-theme-hint-color, #9ca3af);
+      --accent: var(--tg-theme-button-color, #2563eb);
+      --accent-text: var(--tg-theme-button-text-color, #ffffff);
+      --danger: #dc2626;
+      --border: rgba(148, 163, 184, 0.22);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 540px; margin: 0 auto; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(37, 99, 235, 0.16);
+      color: var(--accent);
+      margin-bottom: 10px;
+    }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    .sub { font-size: 13px; color: var(--hint); margin: 0 0 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .meta-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .meta-row:last-child { border-bottom: none; }
+    .meta-k { color: var(--hint); flex: 0 0 auto; }
+    .meta-v { text-align: right; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .pkg-item {
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .pkg-item:last-child { border-bottom: none; padding-bottom: 0; }
+    .pkg-item:first-child { padding-top: 0; }
+    .pkg-title { font-weight: 600; font-size: 14px; word-break: break-all; }
+    .pkg-sub { font-size: 12px; color: var(--hint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 3px; word-break: break-all; }
+    .preview-box {
+      margin: 10px 0 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      overflow: auto;
+      max-height: 170px;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+    input[type="password"] {
+      width: 100%;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 16px;
+      outline: none;
+    }
+    input[type="password"]:focus { border-color: var(--accent); }
+    .security-note {
+      font-size: 12px;
+      color: var(--hint);
+      margin-top: 8px;
+      white-space: pre-line;
+    }
+    .actions { display: flex; gap: 10px; margin-top: 14px; }
+    button {
+      flex: 1;
+      padding: 13px 14px;
+      border: none;
+      border-radius: 12px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: var(--accent-text); }
+    .btn-danger { background: rgba(220, 38, 38, 0.16); color: var(--danger); flex: 0 0 104px; }
+    .status {
+      padding: 12px 14px;
+      border-radius: 12px;
+      font-size: 13px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      display: none;
+      margin-top: 12px;
+    }
+    .status.info { display: block; background: rgba(37, 99, 235, 0.14); color: var(--text); }
+    .status.ok { display: block; background: rgba(22, 163, 74, 0.18); color: #4ade80; }
+    .status.err { display: block; background: rgba(220, 38, 38, 0.18); color: #f87171; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="badge" id="kindBadge">🔒 TLS Direct Approval</div>
+    <h1 id="title">正在加载审批单…</h1>
+    <p class="sub" id="subtitle">正在校验一次性令牌与 Telegram 签名身份</p>
+
+    <div class="card hidden" id="detailsCard"></div>
+
+    <form class="card hidden" id="actionForm" autocomplete="on">
+      <label for="passphrase" id="passLabel">GPG 密钥密码</label>
+      <input type="text" name="username" value="openclaw-secure-gateway-gpg" autocomplete="username" class="hidden" readonly />
+      <input id="passphrase" name="password" type="password" autocomplete="current-password" placeholder="输入 GPG 密码（TLS 直达宿主机，绝不经过 Telegram）" />
+      <div class="security-note" id="secNote">• 仅对本次审批对应的单个子密钥签名，不解锁其他子密钥
+• 签名完成后立即清除 gpg-agent 内存缓存</div>
+      <div class="actions">
+        <button type="submit" class="btn-primary" id="approveBtn">验证并签署</button>
+        <button type="button" class="btn-danger" id="denyBtn">拒绝</button>
+      </div>
+    </form>
+
+    <div class="status" id="statusBox"></div>
+  </div>
+
+  <script>
+    (function () {
+      const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+      if (tg) {
+        tg.ready();
+        tg.expand();
+      }
+      const params = new URLSearchParams(window.location.search);
+      const reqId = params.get("id") || "";
+      const token = params.get("t") || "";
+      const initData = tg ? (tg.initData || "") : "";
+
+      const kindBadge = document.getElementById("kindBadge");
+      const titleEl = document.getElementById("title");
+      const subEl = document.getElementById("subtitle");
+      const detailsCard = document.getElementById("detailsCard");
+      const actionForm = document.getElementById("actionForm");
+      const passLabel = document.getElementById("passLabel");
+      const secNote = document.getElementById("secNote");
+      const passInput = document.getElementById("passphrase");
+      const approveBtn = document.getElementById("approveBtn");
+      const denyBtn = document.getElementById("denyBtn");
+      const statusBox = document.getElementById("statusBox");
+
+      let currentKind = "";
+
+      function setStatus(cls, text) {
+        statusBox.className = "status " + cls;
+        statusBox.textContent = text;
+      }
+
+      function addMetaRow(parent, k, v) {
+        const row = document.createElement("div");
+        row.className = "meta-row";
+        const kEl = document.createElement("span");
+        kEl.className = "meta-k";
+        kEl.textContent = k;
+        const vEl = document.createElement("span");
+        vEl.className = "meta-v";
+        vEl.textContent = v;
+        row.appendChild(kEl);
+        row.appendChild(vEl);
+        parent.appendChild(row);
+      }
+
+      function formatSize(n) {
+        if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+        if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+        return n + " B";
+      }
+
+      async function loadRequest() {
+        if (!reqId || !token) {
+          titleEl.textContent = "无效链接";
+          subEl.textContent = "缺少审批单编号或一次性令牌。";
+          return;
+        }
+        try {
+          const resp = await fetch("/api/request?id=" + encodeURIComponent(reqId) + "&t=" + encodeURIComponent(token), {
+            headers: { "X-Telegram-Init-Data": initData }
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            titleEl.textContent = "无法打开审批单";
+            subEl.textContent = data.error || ("HTTP " + resp.status);
+            return;
+          }
+          currentKind = data.kind;
+          detailsCard.innerHTML = "";
+          detailsCard.classList.remove("hidden");
+
+          if (data.kind === "ssh_sign" && data.ssh) {
+            kindBadge.textContent = "🔐 SSH Agent 协议签名代理 · TLS 直连";
+            titleEl.textContent = "授权本次 SSH 认证签名";
+            subEl.textContent = "单号 " + data.id + " · 来源 " + data.ssh.requester + " · 剩余 " + data.expires_in + "s";
+            addMetaRow(detailsCard, "SSH 用户", data.ssh.ssh_user);
+            addMetaRow(detailsCard, "服务类型", data.ssh.service);
+            addMetaRow(detailsCard, "签名算法", data.ssh.algorithm);
+            addMetaRow(detailsCard, "公钥指纹", data.ssh.fingerprint);
+            if (data.ssh.context) {
+              addMetaRow(detailsCard, "上下文", data.ssh.context);
+            }
+            addMetaRow(detailsCard, "挑战 SHA256", data.ssh.data_sha256);
+            passLabel.textContent = "GPG SSH 认证子密钥密码";
+            secNote.textContent = "• 仅解锁 SSH 认证子密钥完成本次握手签名，签完立即清除缓存\n• 私钥与 gpg-agent 永不暴露给调用方";
+            approveBtn.textContent = "🔐 验证并授权本次 SSH";
+          } else if (data.kind === "gpg_sign" && data.gpg) {
+            kindBadge.textContent = "✍️ 远程 GPG 签名 · TLS 直连";
+            titleEl.textContent = "确认 GPG 签名";
+            subEl.textContent = "单号 " + data.id + " · 来源 " + data.gpg.requester + " · 剩余 " + data.expires_in + "s";
+            addMetaRow(detailsCard, "签名对象", data.gpg.label);
+            addMetaRow(detailsCard, "签名模式", data.gpg.mode);
+            addMetaRow(detailsCard, "数据大小", formatSize(data.gpg.size));
+            addMetaRow(detailsCard, "SHA256", data.gpg.sha256);
+            addMetaRow(detailsCard, "申请原因", data.gpg.reason);
+            if (data.gpg.preview) {
+              const pre = document.createElement("pre");
+              pre.className = "preview-box";
+              pre.textContent = data.gpg.preview;
+              detailsCard.appendChild(pre);
+            }
+            passLabel.textContent = "GPG 签名子密钥密码";
+            approveBtn.textContent = "✍️ 验证并签署";
+          } else if (data.kind === "repo_publish") {
+            kindBadge.textContent = "📦 Arch Repo 签名发布 · TLS 直连";
+            titleEl.textContent = "确认签名并发布 " + data.packages.length + " 个包";
+            subEl.textContent = "单号 " + data.id + " · 来源 " + data.requester + " · 剩余 " + data.expires_in + "s";
+            for (const p of data.packages) {
+              const item = document.createElement("div");
+              item.className = "pkg-item";
+              const t = document.createElement("div");
+              t.className = "pkg-title";
+              t.textContent = p.filename;
+              const s = document.createElement("div");
+              s.className = "pkg-sub";
+              s.textContent = p.pkgname + " " + p.pkgver + " (" + p.arch + ", " + formatSize(p.size) + ")\nsha256: " + p.sha256;
+              item.appendChild(t);
+              item.appendChild(s);
+              detailsCard.appendChild(item);
+            }
+            passLabel.textContent = "GPG 签名子密钥密码";
+            approveBtn.textContent = "🔓 验证并签名发布";
+          }
+
+          if (data.state !== "pending") {
+            setStatus(data.state === "approved" ? "ok" : "err", "当前状态: " + data.state + (data.message ? "\n" + data.message : ""));
+            return;
+          }
+          actionForm.classList.remove("hidden");
+          passInput.focus();
+        } catch (err) {
+          titleEl.textContent = "网络请求失败";
+          subEl.textContent = String(err);
+        }
+      }
+
+      actionForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        if (!passInput.value) {
+          setStatus("err", "请输入 GPG 密码");
+          passInput.focus();
+          return;
+        }
+        approveBtn.disabled = true;
+        denyBtn.disabled = true;
+        setStatus("info", currentKind === "repo_publish"
+          ? "正在校验 SHA256 → GPG 签名 → repo-add → 同步远端，请稍候…"
+          : currentKind === "ssh_sign"
+          ? "正在经 gpg-agent 完成单次 SSH 握手签名并立即清零缓存…"
+          : "正在使用 GPG 签署并立即清零缓存…");
+
+        try {
+          const resp = await fetch("/api/approve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id: reqId,
+              token: token,
+              init_data: initData,
+              passphrase: passInput.value
+            })
+          });
+          passInput.value = "";
+          const data = await resp.json();
+          if (resp.ok && data.status === "approved") {
+            setStatus("ok", "✅ 执行成功\n" + (data.message || ""));
+            actionForm.classList.add("hidden");
+            if (tg) {
+              setTimeout(() => tg.close(), 1500);
+            }
+          } else {
+            setStatus("err", "❌ " + (data.error || ("HTTP " + resp.status)));
+            if (data.retryable) {
+              approveBtn.disabled = false;
+              denyBtn.disabled = false;
+              passInput.focus();
+            } else {
+              actionForm.classList.add("hidden");
+            }
+          }
+        } catch (err) {
+          setStatus("err", "❌ 请求异常: " + String(err));
+          approveBtn.disabled = false;
+          denyBtn.disabled = false;
+        }
+      });
+
+      denyBtn.addEventListener("click", async function () {
+        approveBtn.disabled = true;
+        denyBtn.disabled = true;
+        try {
+          const resp = await fetch("/api/deny", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: reqId, token: token, init_data: initData })
+          });
+          const data = await resp.json();
+          if (resp.ok) {
+            setStatus("err", "❌ 已拒绝本次审批");
+            actionForm.classList.add("hidden");
+            if (tg) {
+              setTimeout(() => tg.close(), 900);
+            }
+          } else {
+            setStatus("err", "❌ " + (data.error || ("HTTP " + resp.status)));
+            approveBtn.disabled = false;
+            denyBtn.disabled = false;
+          }
+        } catch (err) {
+          setStatus("err", "❌ 请求异常: " + String(err));
+          approveBtn.disabled = false;
+          denyBtn.disabled = false;
+        }
+      });
+
+      loadRequest();
+    })();
+  </script>
+</body>
+</html>

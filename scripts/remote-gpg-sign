@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""
+remote-gpg-sign — Gated GPG signing client backed by openclaw-secure-gateway.
+
+Supports two modes:
+  1. Direct CLI mode:
+       remote-gpg-sign --mode detach-armor --label release.tar.gz --reason "Release v1.0" --in file --out file.asc
+  2. Native Git `gpg.program` mode (auto-detected):
+       git config --global gpg.program remote-gpg-sign
+       git commit -S -m "signed without local private keys"
+       git tag -s v1.0 -m "release v1.0"
+     Read-only gpg operations (--verify, --list-keys, --version, etc.) are
+     transparently delegated to the local `gpg` binary.
+"""
+
+import argparse
+import base64
+import getpass
+import http.client
+import json
+import os
+import shutil
+import socket
+import ssl
+import sys
+import time
+import urllib.parse
+
+
+def load_env_file(path):
+    values = {}
+    if not path or not os.path.isfile(path):
+        return values
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            values[k] = v
+    return values
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._sock_path)
+        self.sock = sock
+
+
+class SNIHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, connect_host, port, sni_host, timeout=30, context=None):
+        super().__init__(connect_host, port, timeout=timeout, context=context)
+        self._sni_host = sni_host
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+
+
+class GatewayClient:
+    def __init__(self, config_path=None):
+        cfg_file = config_path or os.environ.get(
+            "GATEWAY_CONFIG",
+            os.path.expanduser("~/.config/openclaw-secure-gateway/client.env"),
+        )
+        file_env = load_env_file(cfg_file)
+
+        def get(key, default=""):
+            return os.environ.get(key, file_env.get(key, default)).strip()
+
+        self.url = get("GATEWAY_URL")
+        self.host_override = get("GATEWAY_HOST")
+        self.token = get("GATEWAY_TOKEN")
+        self.socket_path = get("GATEWAY_SOCKET")
+        self.insecure = get("GATEWAY_INSECURE") in ("1", "true", "yes")
+
+        if not self.url and not self.socket_path:
+            runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+            default_sock = os.path.join(runtime_dir, "openclaw-secure-gateway", "rpc.sock")
+            if os.path.exists(default_sock):
+                self.socket_path = default_sock
+            else:
+                raise RuntimeError(
+                    "Gateway not configured. Set GATEWAY_URL + GATEWAY_TOKEN "
+                    "(or create ~/.config/openclaw-secure-gateway/client.env)."
+                )
+
+        if self.url.startswith("unix://"):
+            self.socket_path = self.url[len("unix://"):]
+            self.url = ""
+
+    def request(self, method, path, body=None, timeout=30):
+        headers = {"Accept": "application/json"}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        if self.socket_path:
+            conn = UnixHTTPConnection(self.socket_path, timeout=timeout)
+            host_header = "localhost"
+        else:
+            parsed = urllib.parse.urlparse(self.url)
+            if parsed.scheme != "https":
+                raise RuntimeError(f"GATEWAY_URL must use https:// or unix:// (got {self.url!r})")
+            if not self.token:
+                raise RuntimeError("GATEWAY_TOKEN is required when using HTTPS GATEWAY_URL")
+            sni_host = parsed.hostname
+            port = parsed.port or 443
+            connect_host = self.host_override or sni_host
+            ctx = ssl.create_default_context()
+            if self.insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            conn = SNIHTTPSConnection(connect_host, port, sni_host, timeout=timeout, context=ctx)
+            host_header = f"{sni_host}:{port}" if parsed.port else sni_host
+            headers["Authorization"] = f"Bearer {self.token}"
+
+        headers["Host"] = host_header
+        try:
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            data = {"raw": raw.decode("utf-8", errors="replace")}
+
+        if resp.status >= 400:
+            err = data.get("error") or data.get("raw") or f"HTTP {resp.status}"
+            raise RuntimeError(f"gateway {method} {path} failed ({resp.status}): {err}")
+        return data
+
+
+def default_requester():
+    user = getpass.getuser()
+    host = socket.gethostname().split(".")[0]
+    return f"{user}@{host}"
+
+
+def infer_git_metadata(payload):
+    text = payload.decode("utf-8", errors="replace")
+    header, sep, body = text.partition("\n\n")
+    first_line = body.strip().splitlines()[0].strip() if sep and body.strip() else ""
+    if header.startswith("tree "):
+        return "git-commit", first_line or "git commit signature"
+    if header.startswith("object "):
+        tag_name = ""
+        for line in header.splitlines():
+            if line.startswith("tag "):
+                tag_name = line[4:].strip()
+                break
+        label = f"git-tag:{tag_name}" if tag_name else "git-tag"
+        return label, first_line or "git tag signature"
+    return "gpg-payload", "remote gpg sign"
+
+
+def write_status_fd(fd, text):
+    if fd is None:
+        return
+    try:
+        os.write(fd, text.encode("utf-8"))
+    except OSError:
+        pass
+
+
+PASSTHROUGH_FLAGS = {
+    "--verify",
+    "--list-keys",
+    "--list-secret-keys",
+    "--fingerprint",
+    "--version",
+    "--show-keys",
+    "--export",
+    "--list-packets",
+    "-k",
+    "-K",
+}
+
+NATIVE_CLI_FLAGS = {"--mode", "--label", "--reason", "--in", "--out", "--config", "--requester", "--timeout"}
+
+
+def is_gpg_compat_argv(argv):
+    for arg in argv:
+        if arg in NATIVE_CLI_FLAGS or any(arg.startswith(f + "=") for f in NATIVE_CLI_FLAGS):
+            return False
+    for arg in argv:
+        if arg in PASSTHROUGH_FLAGS:
+            return True
+        if arg.startswith("--status-fd") or arg in ("--detach-sign", "--clearsign", "--sign", "--armor", "--local-user", "--output"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            if set(arg[1:]).intersection({"b", "s", "a", "u", "o"}):
+                return True
+    return False
+
+
+def parse_gpg_compat_args(argv):
+    opts = {
+        "passthrough": False,
+        "status_fd": None,
+        "detach": False,
+        "clearsign": False,
+        "armor": False,
+        "key_hint": "0000000000000000",
+        "output": None,
+        "input": None,
+    }
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in PASSTHROUGH_FLAGS:
+            opts["passthrough"] = True
+            return opts
+        if arg.startswith("--status-fd="):
+            opts["status_fd"] = int(arg.split("=", 1)[1])
+        elif arg == "--status-fd" and i + 1 < len(argv):
+            i += 1
+            opts["status_fd"] = int(argv[i])
+        elif arg in ("--detach-sign",):
+            opts["detach"] = True
+        elif arg == "--clearsign":
+            opts["clearsign"] = True
+        elif arg == "--armor":
+            opts["armor"] = True
+        elif arg in ("--local-user",):
+            i += 1
+            if i < len(argv):
+                opts["key_hint"] = argv[i]
+        elif arg.startswith("--local-user="):
+            opts["key_hint"] = arg.split("=", 1)[1]
+        elif arg == "--output":
+            i += 1
+            if i < len(argv):
+                opts["output"] = argv[i]
+        elif arg.startswith("--output="):
+            opts["output"] = arg.split("=", 1)[1]
+        elif arg.startswith("--"):
+            # Ignore benign gpg flags such as --batch, --yes, --no-tty, --keyid-format=long, --digest-algo
+            if arg in ("--keyid-format", "--digest-algo", "--pinentry-mode", "--homedir", "--passphrase-fd") and i + 1 < len(argv):
+                i += 1
+        elif arg.startswith("-") and len(arg) > 1:
+            chars = arg[1:]
+            j = 0
+            while j < len(chars):
+                c = chars[j]
+                if c == "b":
+                    opts["detach"] = True
+                elif c == "a":
+                    opts["armor"] = True
+                elif c == "s":
+                    pass
+                elif c == "u":
+                    rest = chars[j + 1 :]
+                    if rest:
+                        opts["key_hint"] = rest
+                        break
+                    if i + 1 < len(argv):
+                        i += 1
+                        opts["key_hint"] = argv[i]
+                    break
+                elif c == "o":
+                    rest = chars[j + 1 :]
+                    if rest:
+                        opts["output"] = rest
+                        break
+                    if i + 1 < len(argv):
+                        i += 1
+                        opts["output"] = argv[i]
+                    break
+                j += 1
+        elif arg != "--":
+            opts["input"] = arg
+        i += 1
+    return opts
+
+
+def execute_sign(client, mode, label, reason, requester, payload, timeout, status_fd=None, key_hint="0000000000000000"):
+    req_resp = client.request(
+        "POST",
+        "/v1/gpg/sign",
+        body={
+            "mode": mode,
+            "label": label,
+            "reason": reason,
+            "requester": requester,
+            "payload_base64": base64.b64encode(payload).decode("ascii"),
+            "timeout_seconds": timeout,
+        },
+        timeout=30,
+    )
+    req_id = req_resp["request_id"]
+    print(
+        f"[remote-gpg-sign] Approval requested ({req_id}) for {label} — confirm in Telegram Mini App...",
+        file=sys.stderr,
+        flush=True,
+    )
+    write_status_fd(status_fd, "[GNUPG:] BEGIN_SIGNING\n")
+    wait_resp = client.request(
+        "POST",
+        "/v1/wait",
+        body={
+            "request_id": req_id,
+            "timeout_seconds": timeout + 15,
+        },
+        timeout=timeout + 30,
+    )
+    if wait_resp.get("status") != "approved" or not wait_resp.get("signature"):
+        status = wait_resp.get("status", "unknown")
+        msg = wait_resp.get("message", "")
+        write_status_fd(status_fd, f"[GNUPG:] FAILURE sign 1\n")
+        raise RuntimeError(f"GPG sign rejected ({status}): {msg}")
+
+    sig_str = wait_resp["signature"]
+    if mode == "detach":
+        sig_bytes = base64.b64decode(sig_str)
+    else:
+        sig_bytes = sig_str.encode("utf-8")
+
+    sig_type = "C" if mode == "clearsign" else "D"
+    ts = int(time.time())
+    write_status_fd(
+        status_fd,
+        f"[GNUPG:] SIG_CREATED {sig_type} 22 8 00 {ts} {key_hint}\n",
+    )
+    return sig_bytes
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+
+    if is_gpg_compat_argv(argv):
+        opts = parse_gpg_compat_args(argv)
+        if opts["passthrough"]:
+            real_gpg = os.environ.get("REAL_GPG") or shutil.which("gpg") or shutil.which("gpg2")
+            if not real_gpg:
+                print("remote-gpg-sign: local gpg binary not found for read-only command", file=sys.stderr)
+                return 127
+            os.execv(real_gpg, [real_gpg] + argv)
+
+        if opts["input"] and opts["input"] != "-":
+            with open(opts["input"], "rb") as fh:
+                payload = fh.read()
+        else:
+            payload = sys.stdin.buffer.read()
+
+        if opts["clearsign"]:
+            mode = "clearsign"
+        elif opts["armor"]:
+            mode = "detach-armor"
+        else:
+            mode = "detach"
+
+        label, reason = infer_git_metadata(payload)
+        try:
+            client = GatewayClient()
+            sig_bytes = execute_sign(
+                client=client,
+                mode=mode,
+                label=label,
+                reason=reason,
+                requester=default_requester(),
+                payload=payload,
+                timeout=300,
+                status_fd=opts["status_fd"],
+                key_hint=opts["key_hint"],
+            )
+        except Exception as exc:
+            print(f"remote-gpg-sign: {exc}", file=sys.stderr)
+            return 1
+
+        if opts["output"] and opts["output"] != "-":
+            with open(opts["output"], "wb") as fh:
+                fh.write(sig_bytes)
+        else:
+            sys.stdout.buffer.write(sig_bytes)
+            sys.stdout.buffer.flush()
+        return 0
+
+    parser = argparse.ArgumentParser(
+        prog="remote-gpg-sign",
+        description="Request gated GPG signing via openclaw-secure-gateway.",
+    )
+    parser.add_argument("--config", help="Path to client.env config file")
+    parser.add_argument(
+        "--mode",
+        choices=("detach-armor", "clearsign", "detach"),
+        default="detach-armor",
+        help="Signature mode (default: detach-armor)",
+    )
+    parser.add_argument("--label", default="", help="Short label shown in Telegram approval card")
+    parser.add_argument("--reason", default="", help="Reason shown in Telegram approval card")
+    parser.add_argument("--requester", default=default_requester(), help="Requester label")
+    parser.add_argument("--in", dest="in_file", default="-", help="Input file path or '-' for stdin")
+    parser.add_argument("--out", dest="out_file", default="-", help="Output file path or '-' for stdout")
+    parser.add_argument("--timeout", type=int, default=300, help="Approval timeout in seconds")
+    args = parser.parse_args(argv)
+
+    if args.in_file == "-":
+        payload = sys.stdin.buffer.read()
+        default_label = "stdin"
+    else:
+        with open(args.in_file, "rb") as fh:
+            payload = fh.read()
+        default_label = os.path.basename(args.in_file)
+
+    label = args.label or default_label
+    reason = args.reason or f"sign {label}"
+
+    try:
+        client = GatewayClient(config_path=args.config)
+        sig_bytes = execute_sign(
+            client=client,
+            mode=args.mode,
+            label=label,
+            reason=reason,
+            requester=args.requester,
+            payload=payload,
+            timeout=args.timeout,
+        )
+    except Exception as exc:
+        print(f"remote-gpg-sign: {exc}", file=sys.stderr)
+        return 1
+
+    if args.out_file == "-":
+        sys.stdout.buffer.write(sig_bytes)
+        sys.stdout.buffer.flush()
+    else:
+        with open(args.out_file, "wb") as fh:
+            fh.write(sig_bytes)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

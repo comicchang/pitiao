@@ -1,116 +1,189 @@
-# gpg-approval-bot
+# openclaw-secure-gateway
 
-用于 GPG/SSH 操作的 Telegram 审批服务。
+[![CI](https://github.com/comicchang/openclaw-secure-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/comicchang/openclaw-secure-gateway/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## 功能
-- 接收审批请求（允许/拒绝按钮）
-- 审批通过后进入密码输入阶段（PENDING）
-- 用户发送密码后自动删除消息并尝试解锁
-- **密码缓存**：解锁成功后使用 `PRESET_PASSPHRASE` 将密码预设到 GPG agent 缓存
-- **智能检测**：SSH 操作前检查密钥缓存状态，避免不必要的重复解锁
-- 成功后写回 `unlocked`，供 wrapper 继续执行真实命令
-- 超时/拒绝时写回失败状态
-- **审批缓存**：相同操作在缓存时间内无需重复审批
+**Zero-key-exposure SSH & GPG signing gateway with Telegram Mini App (direct-HTTPS) human-in-the-loop approval.**
 
-## 目录
-- `main.go`：Bot 主程序
-- `Dockerfile`：容器构建文件
-- `scripts/gpg-ask`：GPG wrapper
-- `scripts/ssh-ask`：SSH wrapper
-- `docker-compose.yaml.example`：独立运行示例
-- `.env.example`：示例环境变量
+Let AI coding agents, containers, or remote developer machines perform SSH logins, `git push`, `git commit -S`, `git tag -s`, and GPG artifact signing **without ever touching your private keys or leaving your `gpg-agent` unlocked** — and without configuring SSH Certificate Authorities on every target server.
 
-## 环境变量
-- `GPG_APPROVAL_BOT_TOKEN`：审批 bot token
-- `GPG_APPROVAL_CHAT_ID`：允许交互的 chat id
-- `APPROVAL_SOCKET`：Unix Socket 路径（默认 `/run/approval-rpc/approval.sock`）
-- `GPG_APPROVAL_TIMEOUT`：单次审批超时时间（秒，默认 60）
-- `SSH_APPROVAL_CACHE_SECONDS`：SSH 审批缓存秒数（默认 1800，设为 `0` 表示每次都审批）
-- `GPG_APPROVAL_CACHE_SECONDS`：GPG 审批缓存秒数（默认 1800，设为 `0` 表示每次都审批）
-- `GPG_UNLOCK_KEY_HINT`：可选，解锁 key 提示
+---
 
-## 独立启动
-```bash
-cp .env.example .env
-# 在 .env 里填写 HOST_APPROVAL_DIR / HOST_GNUPG_DIR / HOST_GPG_AGENT_DIR
-cp docker-compose.yaml.example docker-compose.yaml
-docker compose up -d --build
+## Architecture
+
+```text
+Untrusted Agent / Container / Remote Laptop (NO private keys)
+  │
+  ├─ SSH_AUTH_SOCK (local gated unix socket or remote-ssh-agent over LAN/Tailscale TLS 1.3)
+  │    • REQUEST_IDENTITIES (11) ──► returns public key(s) immediately
+  │    • SIGN_REQUEST (13)       ──► pauses until human approves single signature
+  │    • All mutation opcodes    ──► SSH_AGENT_FAILURE (5)
+  │
+  └─ remote-gpg-sign (CLI or `git config gpg.program`)
+       • Sends payload SHA-256 + preview ──► pauses until human approves
+                │
+                ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    openclaw-secure-gateway (Trusted Host)               │
+│                                                                         │
+│  1. Sends Telegram approval card (user, service, SHA-256, preview)      │
+│  2. Human opens Telegram Mini App ──► direct HTTPS to gateway (:9443)   │
+│     • Verifies Telegram initData HMAC-SHA256 + 5m anti-replay + user.id │
+│     • Passphrase goes ONLY over direct TLS to your host (NEVER Telegram)│
+│  3. Single-shot unlock via gpg-agent (`PRESET_PASSPHRASE` / loopback)   │
+│     • Signs exact approved payload / SSH challenge (TOCTOU SHA-256 chk) │
+│     • Immediately runs `CLEAR_PASSPHRASE --mode=normal <keygrip>`       │
+│  4. Returns only the signature blob to the waiting agent                │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-## 其他 Docker 容器如何使用
-核心思路：
-- 把本目录 `scripts/gpg-ask`、`scripts/ssh-ask` 挂载到目标容器覆盖 `/usr/local/bin/gpg`、`/usr/local/bin/ssh`
-- 共享审批目录
-- 共享 `.gnupg` 与 gpg-agent sockets
+## Security Properties
 
-在你的 compose 里可直接加：
+- **Private keys never leave the trusted host**: Agents and remote machines hold zero `.gnupg` or `.ssh` private key material.
+- **Passphrases never touch Telegram**: Telegram only delivers the approval card and inline WebApp button. The passphrase is submitted directly from the Telegram Mini App WebView over HTTPS to your own host's TLS server.
+- **Strict identity & replay protection**: Every Mini App API call validates Telegram's HMAC-SHA256 `initData`, enforces a 5-minute `auth_date` window, verifies exact `user.id`, requires a per-request 256-bit random token, and locks out after 3 failed passphrase attempts.
+- **No persistent unlock window**: Signing uses GPG's signing subkey (`[S]`) or SSH authentication subkey (`[A]` via `S.gpg-agent.ssh`) for the single approved request and immediately clears the keygrip cache (`CLEAR_PASSPHRASE --mode=normal`), even on GPG 2.4+.
+- **No SSH CA or target-server changes**: Reuses your existing GPG `[A]` SSH key (`S.gpg-agent.ssh`) through a protocol-level `SSH_AUTH_SOCK` signing proxy. Every server that already trusts your SSH public key works out of the box.
+- **Zero third-party Go or Python dependencies**: The gateway binary uses pure Go standard library (`CGO_ENABLED=0`), and all client scripts use pure Python 3 standard library.
 
-```yaml
-services:
-  your-app:
-    environment:
-      APPROVAL_DIR: ${BOT_APPROVAL_DIR}
-      SSH_AUTH_SOCK: ${BOT_SSH_AUTH_SOCK}
-    volumes:
-      - ${BOT_SCRIPT_DIR}/gpg-ask:/usr/local/bin/gpg:ro
-      - ${BOT_SCRIPT_DIR}/ssh-ask:/usr/local/bin/ssh:ro
-      - ${HOST_APPROVAL_DIR}:${BOT_APPROVAL_DIR}
-      - ${HOST_GNUPG_DIR}:${BOT_GNUPG_DIR}
-      - ${HOST_GPG_AGENT_DIR}/S.gpg-agent:${BOT_GNUPG_DIR}/S.gpg-agent
-      - ${HOST_GPG_AGENT_DIR}/S.gpg-agent.extra:${BOT_GNUPG_DIR}/S.gpg-agent.extra
-      - ${HOST_GPG_AGENT_DIR}/S.gpg-agent.browser:${BOT_GNUPG_DIR}/S.gpg-agent.browser
-      - ${HOST_GPG_AGENT_DIR}/S.gpg-agent.ssh:${BOT_GNUPG_DIR}/S.gpg-agent.ssh
-```
+---
 
-## 技术细节
+## Prerequisites (Trusted Host)
 
-### GPG 密码缓存机制
+1. **GnuPG with SSH support enabled**:
+   Add to `~/.gnupg/gpg-agent.conf`:
+   ```conf
+   enable-ssh-support
+   allow-preset-passphrase
+   ```
+   Then reload:
+   ```bash
+   gpgconf --reload gpg-agent
+   ```
+2. **Find your subkey ID & keygrips**:
+   ```bash
+   gpg --list-secret-keys --with-keygrip
+   ```
+   - `GPG_SIGN_KEY_ID`: Signing subkey `[S]` ID with trailing `!` (e.g., `0123456789ABCDEF!`)
+   - `GPG_SIGN_KEYGRIP`: 40-char keygrip of the `[S]` subkey
+   - `GPG_SSH_KEYGRIP`: 40-char keygrip of the `[A]` SSH authentication subkey
+3. **A dedicated Telegram Bot** (created via `@BotFather`) and your numeric Telegram User ID.
+   - Use a separate bot token from any other polling bot to avoid `getUpdates` 409 conflicts.
+4. **A valid HTTPS endpoint & TLS certificate** (required by Telegram Mini Apps, e.g., via `acme.sh` / Let's Encrypt).
 
-解锁流程分为两步：
+---
 
-1. **密码验证**：使用 `gpg --pinentry-mode loopback --passphrase <password> --sign` 验证密码正确性
-2. **密码预设**：验证成功后，使用 `gpg-connect-agent PRESET_PASSPHRASE` 将密码预设到 GPG agent 缓存
-
-这样做的好处：
-- SSH 认证子密钥 `[A]` 和 GPG 签名子密钥 `[S]` 共享主密钥密码，但在 GPG agent 中有独立的缓存状态
-- 单纯的 `gpg --sign` 只会缓存签名子密钥的密码，不会缓存认证子密钥的密码
-- 使用 `PRESET_PASSPHRASE` 可以一次性预设所有子密钥（包括认证子密钥）的密码到缓存
-
-### SSH 密钥缓存检测
-
-`scripts/ssh-ask` 在审批通过后会检查 GPG agent 中的 SSH 密钥缓存状态：
+## Quick Start (Host `systemd --user`)
 
 ```bash
-gpg-connect-agent "keyinfo --ssh-list" /bye
+git clone https://github.com/comicchang/openclaw-secure-gateway.git
+cd openclaw-secure-gateway
+
+# 1. Build & install binary + client scripts
+go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openclaw-secure-gateway .
+install -m 755 scripts/remote-ssh-agent scripts/remote-gpg-sign scripts/approve-repo ~/.local/bin/
+
+# 2. Configure secrets (0600)
+install -d -m 700 ~/.config/openclaw-secure-gateway
+cp .env.example ~/.config/openclaw-secure-gateway/env
+chmod 600 ~/.config/openclaw-secure-gateway/env
+$EDITOR ~/.config/openclaw-secure-gateway/env
+
+# 3. Install & start systemd user unit
+install -d ~/.config/systemd/user
+cp systemd/openclaw-secure-gateway.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now openclaw-secure-gateway.service
+systemctl --user status openclaw-secure-gateway.service
 ```
 
-输出格式：`S KEYINFO <keygrip> D - - <cached> P - <ttl> S`
-
-- 第 7 列为 `1` 表示密钥已缓存，可以直接使用
-- 第 7 列为 `-` 表示密钥未缓存，需要触发解锁流程
-
-### GPG Agent 配置要求
-
-为了使用 `PRESET_PASSPHRASE` 功能，需要在 `~/.gnupg/gpg-agent.conf` 中添加：
-
-```
-allow-preset-passphrase
+Verify health:
+```bash
+curl --unix-socket "$XDG_RUNTIME_DIR/openclaw-secure-gateway/rpc.sock" http://localhost/healthz
 ```
 
-修改后需要重启 GPG agent：
+---
+
+## Usage
+
+### 1. Local Container / Same-Host Agent
+
+Point the agent to the gateway's gated Unix sockets (see [`docker-compose.yaml.example`](docker-compose.yaml.example)):
 
 ```bash
-gpgconf --kill gpg-agent
+export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/openclaw-secure-gateway/ssh-agent.sock"
+ssh-add -L          # Lists your GPG [A] public key immediately (no prompt)
+ssh user@server     # Sends Telegram Mini App approval card for this single login
 ```
 
-## 安全约束
+### 2. Remote Machines (LAN / Tailscale)
 
-**严格禁止在日志中记录密码或可能包含密码的内容**：
+On the gateway host, enable TLS 1.3 RPC on private interfaces only (never expose `10444` to the public Internet):
+```env
+RPC_TCP_LISTEN_ADDR=192.168.1.10:10444,100.64.0.10:10444
+RPC_SHARED_TOKEN=<output of `openssl rand -hex 32`>
+```
 
-- ❌ 不在日志中打印密码明文
-- ❌ 不在日志中打印密码的十六进制编码
-- ❌ 不在日志中打印包含密码的命令行参数
-- ❌ 不回显用户提交的密码内容
-- ✅ 用户发送的密码消息立即删除
-- ✅ 密码通过 stdin 传递给子进程，不出现在进程列表中
-- ✅ 日志只记录操作结果（成功/失败），不记录密码相关内容
+On any remote laptop or server (macOS / Linux), create `~/.config/openclaw-secure-gateway/client.env` (`chmod 600`):
+```env
+GATEWAY_URL=https://sign.example.com:10444
+# Optional: connect directly to a LAN/Tailscale IP while verifying TLS SNI for sign.example.com
+GATEWAY_HOST=192.168.1.10
+GATEWAY_TOKEN=<same RPC_SHARED_TOKEN>
+```
+
+#### Gated SSH & `git push`
+```bash
+# List available public keys from the gateway
+remote-ssh-agent --list
+
+# One-shot gated SSH or git push
+remote-ssh-agent -- ssh user@server hostname
+remote-ssh-agent -- git push origin main
+
+# Or run as a local SSH_AUTH_SOCK proxy
+remote-ssh-agent --socket /tmp/gw-ssh.sock
+```
+
+#### Gated `git commit -S` & `git tag -s`
+```bash
+git config --global gpg.program /path/to/remote-gpg-sign
+git commit -S -m "Signed without local private keys"
+git tag -s v2.0.0 -m "Release v2.0.0"
+```
+Read-only GPG operations (`--verify`, `--list-keys`, `--version`) are automatically passed through to local `gpg`, so `git log --show-signature` continues to work.
+
+#### Generic GPG Artifact Signing
+```bash
+remote-gpg-sign --mode detach-armor --label release.tar.gz --reason "Release v2.0" \
+  --in release.tar.gz --out release.tar.gz.asc
+```
+
+### 3. Optional Arch Linux Package Repository Pipeline
+
+If `REPO_INCOMING_DIR` and `REPO_ROOT` are configured, the gateway can also watch incoming `.pkg.tar.zst` builds (waiting for `.syncthing.*` temp files to settle) and push a Telegram Mini App approval card that verifies every package's SHA-256 against TOCTOU tampering, signs packages and `repo-add` DBs, and optionally runs `rclone sync`. Trigger manually anytime via `approve-repo` or `/publish` in Telegram.
+
+---
+
+## Telegram Bot Commands
+
+| Command | Action |
+|---|---|
+| `/status` | Show active pending approval count (and queued Arch packages if enabled) |
+| `/publish` | Trigger Arch Repo signing approval card (when `REPO_INCOMING_DIR` is configured) |
+| `/lock` | Emergency kill-switch: cancel all pending requests and reload `gpg-agent` |
+
+---
+
+## Development & Tests
+
+```bash
+go vet ./...
+go test -v -race ./...
+python3 -m py_compile scripts/remote-ssh-agent scripts/remote-gpg-sign scripts/approve-repo
+python3 scripts/test_clients.py -v
+```
+
+## License
+
+[MIT](LICENSE)

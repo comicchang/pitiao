@@ -1,0 +1,14 @@
+# Built binary
+/openclaw-secure-gateway
+
+# Local secrets & runtime state
+.env
+client.env
+*.key
+*.pem
+*.bak
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
