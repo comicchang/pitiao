@@ -4,11 +4,11 @@ remote-gpg-sign — Gated GPG signing client backed by PiTiao (批条).
 
 Supports two modes:
   1. Direct CLI mode:
-       remote-gpg-sign --mode detach-armor --label release.tar.gz --reason "Release v1.0" --in file --out file.asc
+       remote-gpg-sign --mode detach-armor --label SHA256SUMS --reason "Release v2.0" --in SHA256SUMS --out SHA256SUMS.asc
   2. Native Git `gpg.program` mode (auto-detected):
        git config --global gpg.program remote-gpg-sign
        git commit -S -m "signed without local private keys"
-       git tag -s v1.0 -m "release v1.0"
+       git tag -s v2.0 -m "release v2.0"
      Read-only gpg operations (--verify, --list-keys, --version, etc.) are
      transparently delegated to the local `gpg` binary.
 """
@@ -19,12 +19,16 @@ import getpass
 import http.client
 import json
 import os
-import shutil
+import re
 import socket
 import ssl
+import stat
 import sys
 import time
 import urllib.parse
+
+MAX_GPG_SIGN_PAYLOAD_BYTES = 256 * 1024
+HEX_KEY_RE = re.compile(r"^[0-9A-Fa-f]{8,40}$")
 
 
 def load_env_file(path):
@@ -36,6 +40,8 @@ def load_env_file(path):
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
             k, v = line.split("=", 1)
             k = k.strip()
             v = v.strip()
@@ -67,6 +73,14 @@ class SNIHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
 
 
+def is_owned_socket(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+
+
 class GatewayClient:
     def __init__(self, config_path=None):
         if config_path:
@@ -82,18 +96,27 @@ class GatewayClient:
         def get(key, default=""):
             return os.environ.get(key, file_env.get(key, default)).strip()
 
-        self.url = get("GATEWAY_URL")
+        env_has_url = bool(os.environ.get("GATEWAY_URL", "").strip())
+        env_has_sock = bool(os.environ.get("GATEWAY_SOCKET", "").strip())
+
+        self.url = "" if (env_has_sock and not env_has_url) else get("GATEWAY_URL")
         self.host_override = get("GATEWAY_HOST")
         self.token = get("GATEWAY_TOKEN")
-        self.socket_path = get("GATEWAY_SOCKET")
+        self.ca_file = get("GATEWAY_CA_FILE")
+        self.socket_path = "" if (env_has_url and not env_has_sock) else get("GATEWAY_SOCKET")
         self.insecure = get("GATEWAY_INSECURE") in ("1", "true", "yes")
 
         if not self.url and not self.socket_path:
-            runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-            for sub in ("pitiao", "openclaw-secure-gateway"):
-                candidate = os.path.join(runtime_dir, sub, "rpc.sock")
-                if os.path.exists(candidate):
-                    self.socket_path = candidate
+            candidates = []
+            xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+            if xdg:
+                candidates.append(os.path.join(xdg, "pitiao", "rpc.sock"))
+                candidates.append(os.path.join(xdg, "openclaw-secure-gateway", "rpc.sock"))
+            else:
+                candidates.append(os.path.join("/tmp", f"pitiao-{os.getuid()}", "rpc.sock"))
+            for cand in candidates:
+                if is_owned_socket(cand):
+                    self.socket_path = cand
                     break
             if not self.socket_path:
                 raise RuntimeError(
@@ -122,14 +145,17 @@ class GatewayClient:
             if not self.token:
                 raise RuntimeError("GATEWAY_TOKEN is required when using HTTPS GATEWAY_URL")
             sni_host = parsed.hostname
+            if not sni_host:
+                raise RuntimeError(f"Invalid GATEWAY_URL hostname: {self.url!r}")
             port = parsed.port or 443
             connect_host = self.host_override or sni_host
-            ctx = ssl.create_default_context()
+            ctx = ssl.create_default_context(cafile=self.ca_file or None)
             if self.insecure:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
             conn = SNIHTTPSConnection(connect_host, port, sni_host, timeout=timeout, context=ctx)
-            host_header = f"{sni_host}:{port}" if parsed.port else sni_host
+            host_for_hdr = f"[{sni_host}]" if ":" in sni_host else sni_host
+            host_header = f"{host_for_hdr}:{port}" if parsed.port else host_for_hdr
             headers["Authorization"] = f"Bearer {self.token}"
 
         headers["Host"] = host_header
@@ -141,20 +167,61 @@ class GatewayClient:
             conn.close()
 
         try:
-            data = json.loads(raw.decode("utf-8")) if raw else {}
-        except Exception:
-            data = {"raw": raw.decode("utf-8", errors="replace")}
+            data = json.loads(raw.decode("utf-8")) if raw else None
+        except Exception as exc:
+            if resp.status == 200:
+                raise RuntimeError(f"gateway {method} {path} returned non-JSON 200 response: {exc}")
+            data = None
 
-        if resp.status >= 400:
-            err = data.get("error") or data.get("raw") or f"HTTP {resp.status}"
-            raise RuntimeError(f"gateway {method} {path} failed ({resp.status}): {err}")
+        if resp.status != 200:
+            err_msg = None
+            if isinstance(data, dict):
+                err_msg = data.get("error")
+            if not err_msg:
+                snippet = raw.decode("utf-8", errors="replace").strip()[:200]
+                err_msg = snippet or f"HTTP {resp.status}"
+            raise RuntimeError(f"gateway {method} {path} failed ({resp.status}): {err_msg}")
+
+        if not isinstance(data, dict):
+            raise RuntimeError(f"gateway {method} {path} returned unexpected JSON payload")
         return data
 
 
 def default_requester():
-    user = getpass.getuser()
+    try:
+        user = getpass.getuser()
+    except (KeyError, OSError):
+        user = f"uid{os.getuid()}"
     host = socket.gethostname().split(".")[0]
     return f"{user}@{host}"
+
+
+def sanitize_key_hint(raw):
+    cleaned = (raw or "").strip()
+    if cleaned.endswith("!"):
+        cleaned = cleaned[:-1]
+    if cleaned.startswith("0x") or cleaned.startswith("0X"):
+        cleaned = cleaned[2:]
+    if HEX_KEY_RE.match(cleaned):
+        return cleaned.upper()
+    return "0000000000000000"
+
+
+def find_real_gpg():
+    self_real = os.path.realpath(__file__)
+    explicit = os.environ.get("REAL_GPG", "").strip()
+    if explicit and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+        if os.path.realpath(explicit) != self_real:
+            return explicit
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        for name in ("gpg", "gpg2"):
+            cand = os.path.join(directory, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                if os.path.realpath(cand) != self_real:
+                    return cand
+    return None
 
 
 def infer_git_metadata(payload):
@@ -187,6 +254,8 @@ PASSTHROUGH_FLAGS = {
     "--verify",
     "--list-keys",
     "--list-secret-keys",
+    "--list-sigs",
+    "--check-sigs",
     "--fingerprint",
     "--version",
     "--show-keys",
@@ -198,18 +267,53 @@ PASSTHROUGH_FLAGS = {
 
 NATIVE_CLI_FLAGS = {"--mode", "--label", "--reason", "--in", "--out", "--config", "--requester", "--timeout"}
 
+BENIGN_NOARG_FLAGS = {
+    "--batch",
+    "--yes",
+    "--no-tty",
+    "--quiet",
+    "--no-verbose",
+    "--verbose",
+    "--with-colons",
+    "--no-auto-key-retrieve",
+    "--no-default-keyring",
+}
+
+BENIGN_VALUE_FLAGS = {
+    "--keyid-format",
+    "--digest-algo",
+    "--pinentry-mode",
+    "--homedir",
+    "--passphrase-fd",
+    "--trust-model",
+    "--comment",
+    "--default-key",
+}
+
 
 def is_gpg_compat_argv(argv):
     for arg in argv:
+        if arg == "--":
+            break
         if arg in NATIVE_CLI_FLAGS or any(arg.startswith(f + "=") for f in NATIVE_CLI_FLAGS):
             return False
     for arg in argv:
+        if arg == "--":
+            break
         if arg in PASSTHROUGH_FLAGS:
             return True
-        if arg.startswith("--status-fd") or arg in ("--detach-sign", "--clearsign", "--sign", "--armor", "--local-user", "--output"):
+        if arg.startswith("--status-fd") or arg in (
+            "--detach-sign",
+            "--clearsign",
+            "--sign",
+            "--armor",
+            "--local-user",
+            "--output",
+            "--decrypt",
+        ):
             return True
         if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
-            if set(arg[1:]).intersection({"b", "s", "a", "u", "o"}):
+            if set(arg[1:]).intersection({"b", "s", "a", "u", "o", "d"}):
                 return True
     return False
 
@@ -219,45 +323,80 @@ def parse_gpg_compat_args(argv):
         "passthrough": False,
         "status_fd": None,
         "detach": False,
+        "sign": False,
         "clearsign": False,
         "armor": False,
         "key_hint": "0000000000000000",
         "output": None,
         "input": None,
     }
+    # Pre-scan for read-only passthrough flags before "--" so flag ordering
+    # (e.g. `--with-keygrip --list-secret-keys`) never fails on a benign preceding option.
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in PASSTHROUGH_FLAGS:
+            opts["passthrough"] = True
+            return opts
+
     i = 0
+    end_of_opts = False
     while i < len(argv):
         arg = argv[i]
+        if end_of_opts:
+            if opts["input"] is not None:
+                raise ValueError(f"unexpected extra positional argument: {arg}")
+            opts["input"] = arg
+            i += 1
+            continue
+        if arg == "--":
+            end_of_opts = True
+            i += 1
+            continue
         if arg in PASSTHROUGH_FLAGS:
             opts["passthrough"] = True
             return opts
         if arg.startswith("--status-fd="):
             opts["status_fd"] = int(arg.split("=", 1)[1])
-        elif arg == "--status-fd" and i + 1 < len(argv):
+        elif arg == "--status-fd":
+            if i + 1 >= len(argv):
+                raise ValueError("--status-fd requires an integer argument")
             i += 1
             opts["status_fd"] = int(argv[i])
-        elif arg in ("--detach-sign",):
+        elif arg == "--detach-sign":
             opts["detach"] = True
+        elif arg == "--sign":
+            opts["sign"] = True
         elif arg == "--clearsign":
             opts["clearsign"] = True
         elif arg == "--armor":
             opts["armor"] = True
-        elif arg in ("--local-user",):
+        elif arg == "--no-armor":
+            opts["armor"] = False
+        elif arg == "--local-user":
+            if i + 1 >= len(argv):
+                raise ValueError("--local-user requires an argument")
             i += 1
-            if i < len(argv):
-                opts["key_hint"] = argv[i]
+            opts["key_hint"] = argv[i]
         elif arg.startswith("--local-user="):
             opts["key_hint"] = arg.split("=", 1)[1]
         elif arg == "--output":
+            if i + 1 >= len(argv):
+                raise ValueError("--output requires an argument")
             i += 1
-            if i < len(argv):
-                opts["output"] = argv[i]
+            opts["output"] = argv[i]
         elif arg.startswith("--output="):
             opts["output"] = arg.split("=", 1)[1]
+        elif arg in BENIGN_NOARG_FLAGS:
+            pass
+        elif arg in BENIGN_VALUE_FLAGS:
+            if i + 1 >= len(argv):
+                raise ValueError(f"{arg} requires an argument")
+            i += 1
+        elif any(arg.startswith(f + "=") for f in BENIGN_VALUE_FLAGS):
+            pass
         elif arg.startswith("--"):
-            # Ignore benign gpg flags such as --batch, --yes, --no-tty, --keyid-format=long, --digest-algo
-            if arg in ("--keyid-format", "--digest-algo", "--pinentry-mode", "--homedir", "--passphrase-fd") and i + 1 < len(argv):
-                i += 1
+            raise ValueError(f"unsupported gpg flag in remote signing mode: {arg}")
         elif arg.startswith("-") and len(arg) > 1:
             chars = arg[1:]
             j = 0
@@ -268,33 +407,57 @@ def parse_gpg_compat_args(argv):
                 elif c == "a":
                     opts["armor"] = True
                 elif c == "s":
-                    pass
+                    opts["sign"] = True
                 elif c == "u":
                     rest = chars[j + 1 :]
                     if rest:
                         opts["key_hint"] = rest
                         break
-                    if i + 1 < len(argv):
-                        i += 1
-                        opts["key_hint"] = argv[i]
+                    if i + 1 >= len(argv):
+                        raise ValueError("-u requires an argument")
+                    i += 1
+                    opts["key_hint"] = argv[i]
                     break
                 elif c == "o":
                     rest = chars[j + 1 :]
                     if rest:
                         opts["output"] = rest
                         break
-                    if i + 1 < len(argv):
-                        i += 1
-                        opts["output"] = argv[i]
+                    if i + 1 >= len(argv):
+                        raise ValueError("-o requires an argument")
+                    i += 1
+                    opts["output"] = argv[i]
                     break
+                elif c in ("q", "v"):
+                    pass
+                else:
+                    raise ValueError(f"unsupported short gpg flag -{c} in remote signing mode")
                 j += 1
-        elif arg != "--":
+        else:
+            if opts["input"] is not None:
+                raise ValueError(f"unexpected extra positional argument: {arg}")
             opts["input"] = arg
         i += 1
+
+    # Fail closed unless an explicit supported remote signing mode was requested.
+    if not opts["detach"] and not opts["clearsign"]:
+        if opts["sign"]:
+            raise ValueError("inline --sign/-s without --detach-sign/-b is not supported by remote-gpg-sign")
+        raise ValueError("no supported signing operation requested (expected --detach-sign/-b or --clearsign)")
+
     return opts
 
 
 def execute_sign(client, mode, label, reason, requester, payload, timeout, status_fd=None, key_hint="0000000000000000"):
+    if len(payload) == 0:
+        raise ValueError("signing payload is empty")
+    if len(payload) > MAX_GPG_SIGN_PAYLOAD_BYTES:
+        raise ValueError(
+            f"payload size ({len(payload)} bytes) exceeds PiTiao limit ({MAX_GPG_SIGN_PAYLOAD_BYTES} bytes); "
+            "for large archives, sign a SHA256SUMS manifest instead"
+        )
+
+    safe_hint = sanitize_key_hint(key_hint)
     req_resp = client.request(
         "POST",
         "/v1/gpg/sign",
@@ -310,7 +473,7 @@ def execute_sign(client, mode, label, reason, requester, payload, timeout, statu
     )
     req_id = req_resp["request_id"]
     print(
-        f"[remote-gpg-sign] Approval requested ({req_id}) for {label} — confirm in Telegram Mini App...",
+        f"[remote-gpg-sign] Approval slip requested ({req_id}) for {label} — confirm in Telegram Mini App...",
         file=sys.stderr,
         flush=True,
     )
@@ -327,7 +490,7 @@ def execute_sign(client, mode, label, reason, requester, payload, timeout, statu
     if wait_resp.get("status") != "approved" or not wait_resp.get("signature"):
         status = wait_resp.get("status", "unknown")
         msg = wait_resp.get("message", "")
-        write_status_fd(status_fd, f"[GNUPG:] FAILURE sign 1\n")
+        write_status_fd(status_fd, "[GNUPG:] FAILURE sign 1\n")
         raise RuntimeError(f"GPG sign rejected ({status}): {msg}")
 
     sig_str = wait_resp["signature"]
@@ -340,7 +503,7 @@ def execute_sign(client, mode, label, reason, requester, payload, timeout, statu
     ts = int(time.time())
     write_status_fd(
         status_fd,
-        f"[GNUPG:] SIG_CREATED {sig_type} 22 8 00 {ts} {key_hint}\n",
+        f"[GNUPG:] SIG_CREATED {sig_type} 22 8 00 {ts} {safe_hint}\n",
     )
     return sig_bytes
 
@@ -350,9 +513,14 @@ def main(argv=None):
         argv = sys.argv[1:]
 
     if is_gpg_compat_argv(argv):
-        opts = parse_gpg_compat_args(argv)
+        try:
+            opts = parse_gpg_compat_args(argv)
+        except ValueError as exc:
+            print(f"remote-gpg-sign: {exc}", file=sys.stderr)
+            return 2
+
         if opts["passthrough"]:
-            real_gpg = os.environ.get("REAL_GPG") or shutil.which("gpg") or shutil.which("gpg2")
+            real_gpg = find_real_gpg()
             if not real_gpg:
                 print("remote-gpg-sign: local gpg binary not found for read-only command", file=sys.stderr)
                 return 127
@@ -408,8 +576,8 @@ def main(argv=None):
         default="detach-armor",
         help="Signature mode (default: detach-armor)",
     )
-    parser.add_argument("--label", default="", help="Short label shown in Telegram approval card")
-    parser.add_argument("--reason", default="", help="Reason shown in Telegram approval card")
+    parser.add_argument("--label", default="", help="Short label shown in Telegram approval slip")
+    parser.add_argument("--reason", default="", help="Reason shown in Telegram approval slip")
     parser.add_argument("--requester", default=default_requester(), help="Requester label")
     parser.add_argument("--in", dest="in_file", default="-", help="Input file path or '-' for stdin")
     parser.add_argument("--out", dest="out_file", default="-", help="Output file path or '-' for stdout")

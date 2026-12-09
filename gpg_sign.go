@@ -2,47 +2,87 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 var errInvalidPassphrase = errors.New("invalid GPG passphrase")
 
-func fileSHA256(path string) (string, int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", 0, err
+func isValidKeygrip(s string) bool {
+	if len(s) != 40 {
+		return false
 	}
-	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return "", 0, err
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+	return true
 }
 
-func clearGPGCache(keygrip string) {
-	keygrip = strings.TrimSpace(keygrip)
-	if keygrip != "" {
-		cmd := exec.Command("gpg-connect-agent", "CLEAR_PASSPHRASE --mode=normal "+keygrip, "/bye")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			log.Printf("warn: CLEAR_PASSPHRASE failed: %v (%s)", err, strings.TrimSpace(string(out)))
+func assuanSucceeded(out string) bool {
+	hasOK := false
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
 		}
-		return
+		if strings.HasPrefix(line, "ERR ") || line == "ERR" {
+			return false
+		}
+		if line == "OK" || strings.HasPrefix(line, "OK ") {
+			hasOK = true
+		}
 	}
-	_ = exec.Command("gpg-connect-agent", "reloadagent", "/bye").Run()
+	return hasOK
+}
+
+func reloadGPGAgent(ctx context.Context) error {
+	// Always detach from caller cancellation so cleanup/lockdown executes even after req.ctx cancels.
+	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, "gpg-connect-agent", "reloadagent", "/bye").CombinedOutput()
+	if err != nil || !assuanSucceeded(string(out)) {
+		return fmt.Errorf("reloadagent failed: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// clearGPGCache explicitly clears the passphrase cache for the target keygrip using
+// --mode=normal (required on GnuPG 2.4+) and verifies Assuan OK/!ERR.
+// Uses context.WithoutCancel so post-sign cleanup ALWAYS runs even if caller ctx was canceled.
+func clearGPGCache(ctx context.Context, keygrip string) error {
+	keygrip = strings.TrimSpace(keygrip)
+	if keygrip == "" {
+		return reloadGPGAgent(ctx)
+	}
+	if !isValidKeygrip(keygrip) {
+		return fmt.Errorf("invalid keygrip format: %q", keygrip)
+	}
+	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, "gpg-connect-agent", "CLEAR_PASSPHRASE --mode=normal "+keygrip, "/bye").CombinedOutput()
+	if err != nil || !assuanSucceeded(string(out)) {
+		return fmt.Errorf("CLEAR_PASSPHRASE(%s) failed: %s", keygrip, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func gpgCLocaleEnv() []string {
+	return append(os.Environ(), "LC_ALL=C", "LANGUAGE=C")
 }
 
 func isBadPassphraseOutput(out string) bool {
@@ -50,10 +90,22 @@ func isBadPassphraseOutput(out string) bool {
 	return strings.Contains(low, "bad passphrase") ||
 		strings.Contains(low, "decryption failed") ||
 		strings.Contains(low, "no passphrase given") ||
-		strings.Contains(low, "pinentry")
+		strings.Contains(low, "passphrase is too")
 }
 
-func signPayloadGPG(cfg *Config, spec *gpgSignSpec, passphrase string) (string, error) {
+func clearOrReloadGPG(ctx context.Context, keygrip string) error {
+	if err := clearGPGCache(ctx, keygrip); err != nil {
+		if reloadErr := reloadGPGAgent(ctx); reloadErr != nil {
+			return fmt.Errorf("clear cache failed (%v) and reloadagent failed (%v)", err, reloadErr)
+		}
+	}
+	return nil
+}
+
+// signPayloadGPG clears any cached signing key first (preventing wrong-passphrase fail-open),
+// signs the exact SHA-256-verified payload via loopback passphrase-fd 0, and verifies
+// post-sign cache clearance before releasing the signature.
+func signPayloadGPG(ctx context.Context, cfg *Config, spec *gpgSignSpec, passphrase string) (string, error) {
 	if spec == nil || len(spec.Payload) == 0 {
 		return "", errors.New("empty signing payload")
 	}
@@ -61,14 +113,16 @@ func signPayloadGPG(cfg *Config, spec *gpgSignSpec, passphrase string) (string, 
 	if hex.EncodeToString(sum[:]) != spec.SHA256 {
 		return "", errors.New("TOCTOU detected: payload SHA256 mismatch")
 	}
+	if err := clearOrReloadGPG(ctx, cfg.GPGSignKeygrip); err != nil {
+		return "", fmt.Errorf("pre-sign cache clear failed: %w", err)
+	}
 
-	defer clearGPGCache(cfg.GPGSignKeygrip)
-
-	tmpDir, err := os.MkdirTemp("", "gw-gpgsign-*")
+	tmpDir, err := os.MkdirTemp("", "pitiao-gpgsign-*")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(tmpDir)
+	_ = os.Chmod(tmpDir, 0o700)
 
 	inPath := filepath.Join(tmpDir, "payload")
 	outPath := filepath.Join(tmpDir, "payload.sig")
@@ -97,12 +151,23 @@ func signPayloadGPG(cfg *Config, spec *gpgSignSpec, passphrase string) (string, 
 	}
 	args = append(args, "--", inPath)
 
-	cmd := exec.Command("gpg", args...)
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "gpg", args...)
+	cmd.Env = gpgCLocaleEnv()
 	cmd.Stdin = strings.NewReader(passphrase + "\n")
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	if err := cmd.Run(); err != nil {
+	runErr := cmd.Run()
+	clearErr := clearOrReloadGPG(ctx, cfg.GPGSignKeygrip)
+	if clearErr != nil {
+		if runErr != nil {
+			return "", fmt.Errorf("gpg sign failed (%s) and post-sign cache clear also failed: %w", strings.TrimSpace(buf.String()), clearErr)
+		}
+		return "", fmt.Errorf("post-sign cache clear failed (refusing to release signature): %w", clearErr)
+	}
+	if runErr != nil {
 		out := strings.TrimSpace(buf.String())
 		if isBadPassphraseOutput(out) {
 			return "", errInvalidPassphrase
@@ -113,7 +178,6 @@ func signPayloadGPG(cfg *Config, spec *gpgSignSpec, passphrase string) (string, 
 	if err != nil || len(sigBytes) == 0 {
 		return "", errors.New("signature output missing or empty")
 	}
-	clearGPGCache(cfg.GPGSignKeygrip)
 	if spec.Mode == "detach" || spec.Mode == "" {
 		return base64.StdEncoding.EncodeToString(sigBytes), nil
 	}
@@ -122,142 +186,168 @@ func signPayloadGPG(cfg *Config, spec *gpgSignSpec, passphrase string) (string, 
 
 // --- Optional Arch Linux Package Repository Pipeline (enabled when REPO_INCOMING_DIR & REPO_ROOT are set) ---
 
+func isSupportedRepoArch(arch string) bool {
+	return arch == "x86_64" || arch == "aarch64" || arch == "any"
+}
+
 func readPkgInfo(pkgPath string) (pkgname, pkgver, arch string, err error) {
-	cmd := exec.Command("tar", "-I", "zstd", "-xOf", pkgPath, ".PKGINFO")
+	absPath, err := filepath.Abs(pkgPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "tar", "--force-local", "-I", "zstd", "-xOf", absPath, ".PKGINFO")
 	out, err := cmd.Output()
 	if err != nil {
-		cmd2 := exec.Command("tar", "-I", "zstd", "-xOf", pkgPath, "./.PKGINFO")
+		cmd2 := exec.CommandContext(ctx, "tar", "--force-local", "-I", "zstd", "-xOf", absPath, "./.PKGINFO")
 		out, err = cmd2.Output()
 		if err != nil {
-			return "", "", "", fmt.Errorf("missing or unreadable .PKGINFO in %s: %w", filepath.Base(pkgPath), err)
+			return "", "", "", fmt.Errorf("failed reading .PKGINFO from %s: %w", filepath.Base(pkgPath), err)
 		}
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		switch k {
-		case "pkgname":
-			if pkgname == "" {
-				pkgname = v
-			}
-		case "pkgver":
-			if pkgver == "" {
-				pkgver = v
-			}
-		case "arch":
-			if arch == "" {
-				arch = v
-			}
+		if strings.HasPrefix(line, "pkgname = ") {
+			pkgname = strings.TrimSpace(strings.TrimPrefix(line, "pkgname = "))
+		} else if strings.HasPrefix(line, "pkgver = ") {
+			pkgver = strings.TrimSpace(strings.TrimPrefix(line, "pkgver = "))
+		} else if strings.HasPrefix(line, "arch = ") {
+			arch = strings.TrimSpace(strings.TrimPrefix(line, "arch = "))
 		}
 	}
-	if pkgname == "" || pkgver == "" || arch == "" {
-		return "", "", "", fmt.Errorf("incomplete .PKGINFO in %s", filepath.Base(pkgPath))
+	if pkgname == "" {
+		pkgname = filepath.Base(pkgPath)
+	}
+	if !isSupportedRepoArch(arch) {
+		return "", "", "", fmt.Errorf("unsupported or missing arch %q in .PKGINFO for %s", arch, filepath.Base(pkgPath))
 	}
 	return pkgname, pkgver, arch, nil
 }
 
-func scanIncomingPackages(dir string) ([]pkgSpec, error) {
-	if strings.TrimSpace(dir) == "" {
-		return nil, errors.New("REPO_INCOMING_DIR not configured")
+func fileSHA256(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
 	}
-	entries, err := os.ReadDir(dir)
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func copyRegularFile(src, dst string, mode os.FileMode) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular file: %s", filepath.Base(src))
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+func scanIncomingPackages(incomingDir string) ([]pkgSpec, error) {
+	entries, err := os.ReadDir(incomingDir)
 	if err != nil {
 		return nil, err
 	}
-	var names []string
+	var pkgs []pkgSpec
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
 		name := e.Name()
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".pkg.tar.zst") {
 			continue
 		}
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	pkgs := make([]pkgSpec, 0, len(names))
-	for _, name := range names {
-		full := filepath.Join(dir, name)
-		pkgname, pkgver, arch, err := readPkgInfo(full)
+		fullPath := filepath.Join(incomingDir, name)
+		info, err := os.Lstat(fullPath)
 		if err != nil {
 			return nil, err
 		}
-		sum, size, err := fileSHA256(full)
+		// Reject symlinks and non-regular files to prevent exfiltration via rclone -L.
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("refusing non-regular file/symlink in incoming dir: %s", name)
+		}
+		sum, sz, err := fileSHA256(fullPath)
+		if err != nil {
+			return nil, err
+		}
+		pkgname, pkgver, arch, err := readPkgInfo(fullPath)
 		if err != nil {
 			return nil, err
 		}
 		pkgs = append(pkgs, pkgSpec{
 			Filename: name,
-			Path:     full,
-			Size:     size,
+			Path:     fullPath,
+			Size:     sz,
 			PkgName:  pkgname,
 			PkgVer:   pkgver,
 			Arch:     arch,
 			SHA256:   sum,
 		})
 	}
+	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].Filename < pkgs[j].Filename })
 	return pkgs, nil
 }
 
 func repoBatchDigest(pkgs []pkgSpec) string {
-	h := sha256.New()
+	var b strings.Builder
 	for _, p := range pkgs {
-		h.Write([]byte(p.Filename))
-		h.Write([]byte{0})
-		h.Write([]byte(p.SHA256))
-		h.Write([]byte{'\n'})
+		b.WriteString(p.Filename)
+		b.WriteByte(':')
+		b.WriteString(p.SHA256)
+		b.WriteByte('\n')
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
-func verifyPackagesUnchanged(pkgs []pkgSpec) error {
-	for _, p := range pkgs {
-		sum, _, err := fileSHA256(p.Path)
-		if err != nil {
-			return fmt.Errorf("package disappeared before signing (%s): %w", p.Filename, err)
-		}
-		if sum != p.SHA256 {
-			return fmt.Errorf("TOCTOU detected: %s SHA256 changed after approval creation", p.Filename)
-		}
-	}
-	return nil
-}
-
-func signSinglePackage(gpgKeyID, pkgPath, sigPath, passphrase string) error {
-	_ = os.Remove(sigPath)
+func signSinglePackage(ctx context.Context, keyID, pkgPath, sigPath, passphrase string) error {
 	args := []string{
 		"--batch", "--yes", "--no-tty",
 		"--pinentry-mode", "loopback",
 		"--passphrase-fd", "0",
 		"--detach-sign", "--no-armor",
 	}
-	if gpgKeyID != "" {
-		args = append(args, "-u", gpgKeyID)
+	if keyID != "" {
+		args = append(args, "-u", keyID)
 	}
 	args = append(args, "--output", sigPath, "--", pkgPath)
 
-	cmd := exec.Command("gpg", args...)
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "gpg", args...)
+	cmd.Env = gpgCLocaleEnv()
 	cmd.Stdin = strings.NewReader(passphrase + "\n")
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
-		out := strings.TrimSpace(buf.String())
-		_ = os.Remove(sigPath)
-		if isBadPassphraseOutput(out) {
+		msg := strings.TrimSpace(out.String())
+		if isBadPassphraseOutput(msg) {
 			return errInvalidPassphrase
 		}
-		return fmt.Errorf("gpg sign %s failed: %s", filepath.Base(pkgPath), out)
+		return fmt.Errorf("gpg sign %s failed: %s", filepath.Base(pkgPath), msg)
 	}
 	info, err := os.Stat(sigPath)
 	if err != nil || info.Size() == 0 {
-		return fmt.Errorf("signature file missing or empty: %s", sigPath)
+		return fmt.Errorf("signature file missing/empty for %s", filepath.Base(pkgPath))
 	}
 	return nil
 }
@@ -267,25 +357,11 @@ func moveFile(src, dst string) error {
 		_ = os.Chmod(dst, 0o644)
 		return nil
 	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
 	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
+	if err := copyRegularFile(src, tmp, 0o644); err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
+	_ = os.Chmod(tmp, 0o644)
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -293,47 +369,77 @@ func moveFile(src, dst string) error {
 	return os.Remove(src)
 }
 
-func runRepoAdd(archDir, repoDBName string) error {
-	entries, err := filepath.Glob(filepath.Join(archDir, "*.pkg.tar.zst"))
-	if err != nil || len(entries) == 0 {
+func ensurePublicRepoDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	sort.Strings(entries)
-	db := filepath.Join(archDir, repoDBName)
-	args1 := append([]string{"-R", "-n", db}, entries...)
-	_ = exec.Command("repo-add", args1...).Run()
+	return os.Chmod(dir, 0o755)
+}
 
-	entries2, err := filepath.Glob(filepath.Join(archDir, "*.pkg.tar.zst"))
-	if err != nil || len(entries2) == 0 {
-		return err
+func runRepoAdd(ctx context.Context, archDir, repoDBName string, pkgPaths []string) error {
+	if len(pkgPaths) == 0 {
+		return fmt.Errorf("repo-add (%s): no new packages provided", filepath.Base(archDir))
 	}
-	sort.Strings(entries2)
-	args2 := append([]string{"-R", "-n", db}, entries2...)
-	out, err := exec.Command("repo-add", args2...).CombinedOutput()
+	sorted := append([]string(nil), pkgPaths...)
+	sort.Strings(sorted)
+	db := filepath.Join(archDir, repoDBName)
+	// Use -R (without -n) on ONLY this batch's new packages so:
+	// 1) version upgrades cleanly remove old package files, and
+	// 2) same-version rebuilds/re-signs update DB checksums & PGPSIG instead of leaving stale metadata.
+	args := append([]string{"-R", db}, sorted...)
+	cmdCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, "repo-add", args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("repo-add (%s) failed: %s", filepath.Base(archDir), strings.TrimSpace(string(out)))
+	}
+	// Ensure generated repo DB & files archives are world-readable (0644) despite process UMask=0077.
+	stem := strings.SplitN(repoDBName, ".db", 2)[0]
+	if stem != "" {
+		dirEntries, readErr := os.ReadDir(archDir)
+		if readErr == nil {
+			for _, de := range dirEntries {
+				name := de.Name()
+				if !strings.HasPrefix(name, stem+".db") && !strings.HasPrefix(name, stem+".files") {
+					continue
+				}
+				full := filepath.Join(archDir, name)
+				if info, lErr := os.Lstat(full); lErr == nil && info.Mode().IsRegular() {
+					_ = os.Chmod(full, 0o644)
+				}
+			}
+		}
 	}
 	return nil
 }
 
-func syncRcloneRemote(repoRoot, rcloneRemote string) error {
-	if strings.TrimSpace(rcloneRemote) == "" {
+// syncRcloneRemote syncs ONLY architectures explicitly touched in this publish batch
+// and refuses to run `rclone sync` on an empty local directory (preventing remote wipes).
+func syncRcloneRemote(ctx context.Context, repoRoot, rcloneRemote string, touchedArches []string) error {
+	if strings.TrimSpace(rcloneRemote) == "" || len(touchedArches) == 0 {
 		return nil
 	}
 	remoteBase := strings.TrimRight(rcloneRemote, "/")
 	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	for _, arch := range []string{"aarch64", "x86_64"} {
+	errs := make(chan error, len(touchedArches))
+	for _, arch := range touchedArches {
+		src := filepath.Join(repoRoot, arch)
+		entries, err := filepath.Glob(filepath.Join(src, "*.pkg.tar.zst"))
+		if err != nil || len(entries) == 0 {
+			errs <- fmt.Errorf("refusing rclone sync for empty local arch directory %s", arch)
+			continue
+		}
 		wg.Add(1)
-		go func(a string) {
+		go func(a, localDir string) {
 			defer wg.Done()
-			src := filepath.Join(repoRoot, a)
 			dst := remoteBase + "/" + a + "/"
-			out, err := exec.Command("rclone", "sync", "-L", "--transfers", "16", "--checkers", "16", src, dst).CombinedOutput()
+			cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			defer cancel()
+			out, err := exec.CommandContext(cmdCtx, "rclone", "sync", "-L", "--transfers", "16", "--checkers", "16", localDir, dst).CombinedOutput()
 			if err != nil {
 				errs <- fmt.Errorf("rclone %s failed: %s", a, strings.TrimSpace(string(out)))
 			}
-		}(arch)
+		}(arch, src)
 	}
 	wg.Wait()
 	close(errs)
@@ -347,100 +453,183 @@ func syncRcloneRemote(repoRoot, rcloneRemote string) error {
 	return nil
 }
 
-func signAndPublishRepo(cfg *Config, pkgs []pkgSpec, passphrase string) (string, error) {
+// signAndPublishRepo copies approved packages into a private 0700 staging directory,
+// verifies SHA-256 on the staged copies (eliminating incoming->sign->move TOCTOU),
+// signs them under signMu (releasing signMu immediately after cache clear so SSH/GPG
+// requests are never blocked by repo-add/rclone), publishes atomically into RepoRoot,
+// runs repo-add, and syncs ONLY touched non-empty architectures.
+func signAndPublishRepo(ctx context.Context, cfg *Config, pkgs []pkgSpec, passphrase string, withSignLock func(func() error) error) (string, error) {
 	if len(pkgs) == 0 {
 		return "", errors.New("no packages in request")
 	}
 	if strings.TrimSpace(cfg.RepoRoot) == "" {
 		return "", errors.New("REPO_ROOT not configured")
 	}
-	if err := verifyPackagesUnchanged(pkgs); err != nil {
-		return "", err
+	// Pre-validate all architectures and reject duplicate (pkgname, target-arch) entries
+	// in the same batch so `repo-add -R` never self-deletes an earlier file in the same invocation.
+	seenTarget := make(map[string]string, len(pkgs)*2)
+	for _, p := range pkgs {
+		if !isSupportedRepoArch(p.Arch) {
+			return "", fmt.Errorf("unsupported package arch %q for %s", p.Arch, p.Filename)
+		}
+		targets := []string{p.Arch}
+		if p.Arch == "any" {
+			targets = []string{"x86_64", "aarch64"}
+		}
+		for _, ta := range targets {
+			key := p.PkgName + "\x00" + ta
+			if prev, exists := seenTarget[key]; exists {
+				return "", fmt.Errorf("duplicate package %q for arch %s in same batch (%s vs %s); remove older version from incoming first", p.PkgName, ta, prev, p.Filename)
+			}
+			seenTarget[key] = p.Filename
+		}
 	}
 
-	defer clearGPGCache(cfg.GPGSignKeygrip)
+	stageDir, err := os.MkdirTemp("", "pitiao-repo-stage-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(stageDir)
+	_ = os.Chmod(stageDir, 0o700)
 
-	sigPaths := make([]string, len(pkgs))
+	stagedPkgs := make([]pkgSpec, len(pkgs))
 	for i, p := range pkgs {
-		sigPath := p.Path + ".sig"
-		if err := signSinglePackage(cfg.GPGSignKeyID, p.Path, sigPath, passphrase); err != nil {
-			for j := 0; j < i; j++ {
-				_ = os.Remove(sigPaths[j])
-			}
+		dst := filepath.Join(stageDir, p.Filename)
+		if err := copyRegularFile(p.Path, dst, 0o600); err != nil {
+			return "", fmt.Errorf("stage copy %s failed: %w", p.Filename, err)
+		}
+		sum, sz, err := fileSHA256(dst)
+		if err != nil {
 			return "", err
 		}
-		sigPaths[i] = sigPath
+		if sum != p.SHA256 || sz != p.Size {
+			return "", fmt.Errorf("TOCTOU detected: %s changed before staging", p.Filename)
+		}
+		staged := p
+		staged.Path = dst
+		stagedPkgs[i] = staged
 	}
-	clearGPGCache(cfg.GPGSignKeygrip)
 
+	sigPaths := make([]string, len(stagedPkgs))
+	signBlock := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := clearOrReloadGPG(ctx, cfg.GPGSignKeygrip); err != nil {
+			return fmt.Errorf("pre-sign cache clear failed: %w", err)
+		}
+		for i, p := range stagedPkgs {
+			sigPath := p.Path + ".sig"
+			if err := signSinglePackage(ctx, cfg.GPGSignKeyID, p.Path, sigPath, passphrase); err != nil {
+				if clearErr := clearOrReloadGPG(ctx, cfg.GPGSignKeygrip); clearErr != nil {
+					return fmt.Errorf("package sign failed (%v) and cache clear also failed: %w", err, clearErr)
+				}
+				return err
+			}
+			sigPaths[i] = sigPath
+		}
+		if err := clearOrReloadGPG(ctx, cfg.GPGSignKeygrip); err != nil {
+			return fmt.Errorf("post-sign cache clear failed: %w", err)
+		}
+		return nil
+	}
+	if withSignLock != nil {
+		err = withSignLock(signBlock)
+	} else {
+		err = signBlock()
+	}
+	if err != nil {
+		return "", err
+	}
+
+	if err := ensurePublicRepoDir(cfg.RepoRoot); err != nil {
+		return "", err
+	}
 	x86Dir := filepath.Join(cfg.RepoRoot, "x86_64")
 	armDir := filepath.Join(cfg.RepoRoot, "aarch64")
-	if err := os.MkdirAll(x86Dir, 0o755); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(armDir, 0o755); err != nil {
-		return "", err
-	}
+	var x86Added []string
+	var armAdded []string
+	published := make([]string, 0, len(stagedPkgs))
 
-	touchedX86 := false
-	touchedArm := false
-	published := make([]string, 0, len(pkgs))
-
-	for i, p := range pkgs {
+	for i, p := range stagedPkgs {
 		sigSrc := sigPaths[i]
 		sigName := p.Filename + ".sig"
-		switch {
-		case p.Arch == "x86_64" || strings.Contains(p.Filename, "-x86_64."):
-			if err := moveFile(p.Path, filepath.Join(x86Dir, p.Filename)); err != nil {
+		switch p.Arch {
+		case "x86_64":
+			if err := ensurePublicRepoDir(x86Dir); err != nil {
+				return "", err
+			}
+			dstPkg := filepath.Join(x86Dir, p.Filename)
+			if err := moveFile(p.Path, dstPkg); err != nil {
 				return "", err
 			}
 			if err := moveFile(sigSrc, filepath.Join(x86Dir, sigName)); err != nil {
 				return "", err
 			}
-			touchedX86 = true
-		case p.Arch == "aarch64" || strings.Contains(p.Filename, "-aarch64."):
-			if err := moveFile(p.Path, filepath.Join(armDir, p.Filename)); err != nil {
+			x86Added = append(x86Added, dstPkg)
+		case "aarch64":
+			if err := ensurePublicRepoDir(armDir); err != nil {
+				return "", err
+			}
+			dstPkg := filepath.Join(armDir, p.Filename)
+			if err := moveFile(p.Path, dstPkg); err != nil {
 				return "", err
 			}
 			if err := moveFile(sigSrc, filepath.Join(armDir, sigName)); err != nil {
 				return "", err
 			}
-			touchedArm = true
-		case p.Arch == "any" || strings.Contains(p.Filename, "-any."):
-			if err := moveFile(p.Path, filepath.Join(x86Dir, p.Filename)); err != nil {
+			armAdded = append(armAdded, dstPkg)
+		case "any":
+			if err := ensurePublicRepoDir(x86Dir); err != nil {
+				return "", err
+			}
+			if err := ensurePublicRepoDir(armDir); err != nil {
+				return "", err
+			}
+			dstX86 := filepath.Join(x86Dir, p.Filename)
+			dstArm := filepath.Join(armDir, p.Filename)
+			if err := moveFile(p.Path, dstX86); err != nil {
 				return "", err
 			}
 			if err := moveFile(sigSrc, filepath.Join(x86Dir, sigName)); err != nil {
 				return "", err
 			}
-			_ = os.Remove(filepath.Join(armDir, p.Filename))
+			_ = os.Remove(dstArm)
 			_ = os.Remove(filepath.Join(armDir, sigName))
-			if err := os.Symlink(filepath.Join("..", "x86_64", p.Filename), filepath.Join(armDir, p.Filename)); err != nil {
+			if err := os.Symlink(filepath.Join("..", "x86_64", p.Filename), dstArm); err != nil {
 				return "", err
 			}
 			if err := os.Symlink(filepath.Join("..", "x86_64", sigName), filepath.Join(armDir, sigName)); err != nil {
 				return "", err
 			}
-			touchedX86 = true
-			touchedArm = true
-		default:
-			return "", fmt.Errorf("unsupported package arch %q for %s", p.Arch, p.Filename)
+			x86Added = append(x86Added, dstX86)
+			armAdded = append(armAdded, dstArm)
 		}
 		published = append(published, fmt.Sprintf("%s %s (%s)", p.PkgName, p.PkgVer, p.Arch))
 	}
 
-	if touchedArm {
-		if err := runRepoAdd(armDir, cfg.RepoDBName); err != nil {
+	var touchedArches []string
+	if len(armAdded) > 0 {
+		if err := runRepoAdd(ctx, armDir, cfg.RepoDBName, armAdded); err != nil {
 			return "", err
 		}
+		touchedArches = append(touchedArches, "aarch64")
 	}
-	if touchedX86 {
-		if err := runRepoAdd(x86Dir, cfg.RepoDBName); err != nil {
+	if len(x86Added) > 0 {
+		if err := runRepoAdd(ctx, x86Dir, cfg.RepoDBName, x86Added); err != nil {
 			return "", err
 		}
+		touchedArches = append(touchedArches, "x86_64")
 	}
-	if err := syncRcloneRemote(cfg.RepoRoot, cfg.RcloneRemote); err != nil {
+	if err := syncRcloneRemote(ctx, cfg.RepoRoot, cfg.RcloneRemote, touchedArches); err != nil {
 		return "", err
+	}
+
+	// Remove incoming originals only after repo-add and rclone sync succeeded, verifying SHA-256 matches.
+	for _, orig := range pkgs {
+		if sum, sz, err := fileSHA256(orig.Path); err == nil && sum == orig.SHA256 && sz == orig.Size {
+			_ = os.Remove(orig.Path)
+		}
 	}
 
 	return fmt.Sprintf("Published %d package(s): %s", len(published), strings.Join(published, ", ")), nil

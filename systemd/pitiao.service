@@ -1,7 +1,6 @@
 [Unit]
 Description=PiTiao (批条) — Telegram Mini App Gated SSH Agent & GPG Signing Gateway
-After=network-online.target gpg-agent.socket gpg-agent-ssh.socket
-Wants=network-online.target
+After=gpg-agent.socket gpg-agent-ssh.socket
 
 [Service]
 Type=simple

@@ -2,12 +2,14 @@
 #
 # Recommended topology:
 #   - Run pitiao on the trusted host (via systemd user service) where your locked ~/.gnupg lives.
+#   - Run the container under the same numeric UID (e.g., 1000:1000) that owns the host sockets.
 #   - Mount ONLY the gated runtime sockets into the untrusted agent container.
 #   - NEVER mount ~/.gnupg, ~/.ssh, or the real S.gpg-agent.ssh socket into the agent container.
 
 services:
   agent:
-    image: alpine:latest
+    image: python:3.12-alpine
+    user: "1000:1000"
     command: ["sleep", "infinity"]
     environment:
       # Points ssh/git directly to PiTiao's gated SSH_AUTH_SOCK proxy.
@@ -18,6 +20,8 @@ services:
       - /run/user/1000/pitiao:/run/pitiao
       - ./scripts/remote-gpg-sign:/usr/local/bin/remote-gpg-sign:ro
       - ./scripts/remote-ssh-agent:/usr/local/bin/remote-ssh-agent:ro
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid
     read_only: true
     security_opt:
       - no-new-privileges:true

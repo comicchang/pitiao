@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  offline-check:
+  offline-check-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,3 +20,11 @@ jobs:
         run: |
           make check
           echo "PiTiao check passed — zero keys leaked, gpg-agent remains tightly locked."
+
+  client-check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: macOS Python client protocol & syntax checks
+        run: make test-py test-guardrails

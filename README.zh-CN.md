@@ -120,10 +120,11 @@ chmod 600 ~/.config/pitiao/env
 
 ### 1. 钥匙串宿主机准备
 
-在 `~/.gnupg/gpg-agent.conf` 中启用 SSH 支持与单次预设口令：
+在 `~/.gnupg/gpg-agent.conf` 中启用 SSH 支持、loopback pinentry 与单次预设口令：
 
 ```conf
 enable-ssh-support
+allow-loopback-pinentry
 allow-preset-passphrase
 ```
 
@@ -189,9 +190,9 @@ git config --global gpg.program /path/to/remote-gpg-sign
 git commit -S -m "通过 PiTiao 远程批条签名"
 git tag -s v2.0.0 -m "Release v2.0.0"
 
-# 通用文件 GPG 分离签名
-remote-gpg-sign --mode detach-armor --label release.tar.gz --reason "Release v2.0" \
-  --in release.tar.gz --out release.tar.gz.asc
+# 通用文件 GPG 分离签名（单次载荷上限 256 KiB；大包建议签署 SHA256SUMS 清单）
+remote-gpg-sign --mode detach-armor --label SHA256SUMS --reason "Release v2.0" \
+  --in SHA256SUMS --out SHA256SUMS.asc
 ```
 
 ### 5. Telegram Bot 管理员指令

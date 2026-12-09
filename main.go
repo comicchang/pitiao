@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	_ "embed"
@@ -10,15 +11,18 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -47,7 +51,6 @@ type Config struct {
 	GPGSignKeyID        string
 	GPGSignKeygrip      string
 	GPGSSHKeygrip       string
-	SSHUnlockTTL        int
 	ApprovalTimeout     int
 	RepoIncomingDir     string
 	RepoRoot            string
@@ -77,11 +80,41 @@ func envIntOr(k string, def int) int {
 	return v
 }
 
-func loadConfig() (*Config, error) {
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = "/tmp"
+func defaultRuntimeDir() string {
+	if d := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); d != "" {
+		return filepath.Join(d, "pitiao")
 	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("pitiao-%d", os.Getuid()))
+}
+
+// ensurePrivateDir creates dir (0700) if missing and verifies it is a real directory
+// owned by the current UID with no group/other permissions (preventing /tmp hijacking).
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("socket dir %s is not a real directory", dir)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if st.Uid != uint32(os.Getuid()) {
+			return fmt.Errorf("socket dir %s is owned by uid %d (expected %d)", dir, st.Uid, os.Getuid())
+		}
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("failed tightening permissions on %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+func loadConfig() (*Config, error) {
+	runtimeDir := defaultRuntimeDir()
 
 	botToken := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
 	if botToken == "" {
@@ -109,6 +142,28 @@ func loadConfig() (*Config, error) {
 		return nil, errors.New("TLS_CERT_FILE and TLS_KEY_FILE are required")
 	}
 
+	signGrip := strings.TrimSpace(os.Getenv("GPG_SIGN_KEYGRIP"))
+	if signGrip != "" && !isValidKeygrip(signGrip) {
+		return nil, fmt.Errorf("GPG_SIGN_KEYGRIP must be 40 hex chars (got %q)", signGrip)
+	}
+	sshGrip := strings.TrimSpace(os.Getenv("GPG_SSH_KEYGRIP"))
+	if sshGrip != "" {
+		for _, g := range strings.Split(sshGrip, ",") {
+			g = strings.TrimSpace(g)
+			if g != "" && !isValidKeygrip(g) {
+				return nil, fmt.Errorf("GPG_SSH_KEYGRIP entry must be 40 hex chars (got %q)", g)
+			}
+		}
+	}
+
+	approvalTimeout := envIntOr("APPROVAL_TIMEOUT_SECONDS", 300)
+	if approvalTimeout < 10 {
+		approvalTimeout = 10
+	}
+	if approvalTimeout > 1800 {
+		approvalTimeout = 1800
+	}
+
 	return &Config{
 		BotToken:            botToken,
 		AllowedChatID:       chatID,
@@ -117,16 +172,15 @@ func loadConfig() (*Config, error) {
 		WebListenAddr:       envOr("WEB_LISTEN_ADDR", ":9443"),
 		TLSCertFile:         tlsCert,
 		TLSKeyFile:          tlsKey,
-		RPCSocketPath:       envOr("RPC_SOCKET_PATH", filepath.Join(runtimeDir, "pitiao/rpc.sock")),
+		RPCSocketPath:       envOr("RPC_SOCKET_PATH", filepath.Join(runtimeDir, "rpc.sock")),
 		RPCTCPListenAddr:    strings.TrimSpace(os.Getenv("RPC_TCP_LISTEN_ADDR")),
 		RPCSharedToken:      strings.TrimSpace(os.Getenv("RPC_SHARED_TOKEN")),
-		SSHAgentProxySocket: envOr("SSH_AGENT_PROXY_SOCKET", filepath.Join(runtimeDir, "pitiao/ssh-agent.sock")),
+		SSHAgentProxySocket: envOr("SSH_AGENT_PROXY_SOCKET", filepath.Join(runtimeDir, "ssh-agent.sock")),
 		UpstreamSSHAuthSock: strings.TrimSpace(os.Getenv("UPSTREAM_SSH_AUTH_SOCK")),
 		GPGSignKeyID:        strings.TrimSpace(os.Getenv("GPG_SIGN_KEY_ID")),
-		GPGSignKeygrip:      strings.TrimSpace(os.Getenv("GPG_SIGN_KEYGRIP")),
-		GPGSSHKeygrip:       strings.TrimSpace(os.Getenv("GPG_SSH_KEYGRIP")),
-		SSHUnlockTTL:        envIntOr("SSH_UNLOCK_TTL_SECONDS", 0),
-		ApprovalTimeout:     envIntOr("APPROVAL_TIMEOUT_SECONDS", 300),
+		GPGSignKeygrip:      strings.ToUpper(signGrip),
+		GPGSSHKeygrip:       strings.ToUpper(sshGrip),
+		ApprovalTimeout:     approvalTimeout,
 		RepoIncomingDir:     strings.TrimSpace(os.Getenv("REPO_INCOMING_DIR")),
 		RepoRoot:            strings.TrimSpace(os.Getenv("REPO_ROOT")),
 		RepoDBName:          envOr("REPO_DB_NAME", "custom.db.tar.gz"),
@@ -139,9 +193,13 @@ func loadConfig() (*Config, error) {
 type certReloader struct {
 	certPath string
 	keyPath  string
+	reloadMu sync.Mutex
 	mu       sync.RWMutex
 	cert     *tls.Certificate
-	modTime  time.Time
+	certMod  time.Time
+	certSize int64
+	keyMod   time.Time
+	keySize  int64
 }
 
 func newCertReloader(certPath, keyPath string) (*certReloader, error) {
@@ -153,7 +211,11 @@ func newCertReloader(certPath, keyPath string) (*certReloader, error) {
 }
 
 func (r *certReloader) reload() error {
-	info, err := os.Stat(r.certPath)
+	cInfo, err := os.Stat(r.certPath)
+	if err != nil {
+		return err
+	}
+	kInfo, err := os.Stat(r.keyPath)
 	if err != nil {
 		return err
 	}
@@ -163,22 +225,36 @@ func (r *certReloader) reload() error {
 	}
 	r.mu.Lock()
 	r.cert = &c
-	r.modTime = info.ModTime()
+	r.certMod = cInfo.ModTime()
+	r.certSize = cInfo.Size()
+	r.keyMod = kInfo.ModTime()
+	r.keySize = kInfo.Size()
 	r.mu.Unlock()
 	return nil
 }
 
 func (r *certReloader) getCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if info, err := os.Stat(r.certPath); err == nil {
+	cInfo, err1 := os.Stat(r.certPath)
+	kInfo, err2 := os.Stat(r.keyPath)
+	if err1 == nil && err2 == nil {
 		r.mu.RLock()
-		changed := info.ModTime().After(r.modTime)
+		changed := !cInfo.ModTime().Equal(r.certMod) || cInfo.Size() != r.certSize ||
+			!kInfo.ModTime().Equal(r.keyMod) || kInfo.Size() != r.keySize
 		r.mu.RUnlock()
 		if changed {
-			if err := r.reload(); err != nil {
-				log.Printf("warn: failed to hot-reload TLS cert: %v", err)
-			} else {
-				log.Printf("hot-reloaded TLS certificate from %s", r.certPath)
+			r.reloadMu.Lock()
+			r.mu.RLock()
+			stillChanged := !cInfo.ModTime().Equal(r.certMod) || cInfo.Size() != r.certSize ||
+				!kInfo.ModTime().Equal(r.keyMod) || kInfo.Size() != r.keySize
+			r.mu.RUnlock()
+			if stillChanged {
+				if err := r.reload(); err != nil {
+					log.Printf("warn: failed to hot-reload TLS cert: %v", err)
+				} else {
+					log.Printf("hot-reloaded TLS certificate from %s", r.certPath)
+				}
 			}
+			r.reloadMu.Unlock()
 		}
 	}
 	r.mu.RLock()
@@ -187,13 +263,17 @@ func (r *certReloader) getCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate,
 }
 
 type gatewayServer struct {
-	cfg       *Config
-	mgr       *approvalManager
-	tg        *tgClient
-	sshSignFn func(cfg *Config, spec *sshSignSpec, passphrase string) (string, error)
-	gpgSignFn func(cfg *Config, spec *gpgSignSpec, passphrase string) (string, error)
-	publishFn func(cfg *Config, pkgs []pkgSpec, passphrase string) (string, error)
-	sshIDsFn  func(cfg *Config) ([]sshIdentity, error)
+	cfg          *Config
+	mgr          *approvalManager
+	tg           *tgClient
+	shuttingDown atomic.Bool
+	signMu       sync.Mutex // Serializes gpg-agent cache/sign/reload operations only
+	repoMu       sync.Mutex // Serializes Arch Repo staging/repo-add/rclone operations
+	sshSignFn    func(ctx context.Context, cfg *Config, spec *sshSignSpec, passphrase string) (string, error)
+	gpgSignFn    func(ctx context.Context, cfg *Config, spec *gpgSignSpec, passphrase string) (string, error)
+	publishFn    func(ctx context.Context, cfg *Config, pkgs []pkgSpec, passphrase string, withSignLock func(func() error) error) (string, error)
+	sshIDsFn     func(cfg *Config) ([]sshIdentity, error)
+	reloadFn     func(ctx context.Context) error
 }
 
 func newGatewayServer(cfg *Config, tg *tgClient) *gatewayServer {
@@ -205,6 +285,7 @@ func newGatewayServer(cfg *Config, tg *tgClient) *gatewayServer {
 		gpgSignFn: signPayloadGPG,
 		publishFn: signAndPublishRepo,
 		sshIDsFn:  fetchSSHIdentities,
+		reloadFn:  reloadGPGAgent,
 	}
 }
 
@@ -214,10 +295,16 @@ func (s *gatewayServer) scheduleTimeout(req *approvalReq) {
 		d = 0
 	}
 	go func() {
-		<-time.After(d)
-		if req.finalize(stateTimeout, "approval timed out", "") {
-			s.tg.updateCardStatus(req, "⏱️ 审批已超时失效")
-			log.Printf("request expired id=%s kind=%s", req.ID, req.Kind)
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-req.done:
+			return
+		case <-timer.C:
+			if req.expireIfPending("approval timed out") {
+				s.tg.updateCardStatus(req, "⏱️ 批条已超时失效")
+				log.Printf("request expired id=%s kind=%s", req.ID, req.Kind)
+			}
 		}
 	}()
 }
@@ -247,13 +334,44 @@ func sanitizePreview(b []byte) string {
 	return out
 }
 
-func (s *gatewayServer) createSSHSignRequest(requester, context string, keyBlob, data []byte, flags uint32, timeoutSec int) (*approvalReq, error) {
+func (s *gatewayServer) deliverApprovalCard(req *approvalReq) error {
+	if err := s.mgr.add(req); err != nil {
+		return err
+	}
+	msgID, err := s.tg.sendApprovalCard(req)
+	if err != nil {
+		s.mgr.remove(req.ID)
+		log.Printf("telegram card delivery failed id=%s: %v", req.ID, err)
+		return errors.New("telegram approval card delivery failed")
+	}
+	if alreadyFin, st := req.setMessageID(msgID); alreadyFin {
+		s.tg.updateCardStatus(req, "ℹ️ 批条状态已更新: "+html.EscapeString(st))
+	}
+	s.scheduleTimeout(req)
+	return nil
+}
+
+func (s *gatewayServer) createSSHSignRequest(requester, contextStr string, keyBlob, data []byte, flags uint32, timeoutSec int) (*approvalReq, error) {
 	if len(keyBlob) == 0 || len(keyBlob) > 8192 {
 		return nil, errors.New("invalid key_blob size")
 	}
 	if len(data) == 0 || len(data) > maxSSHSignDataBytes {
 		return nil, fmt.Errorf("data size must be 1..%d bytes", maxSSHSignDataBytes)
 	}
+	if s.sshIDsFn != nil {
+		ids, err := s.sshIDsFn(s.cfg)
+		if err != nil {
+			return nil, fmt.Errorf("cannot verify authorized SSH keys: %w", err)
+		}
+		if !isAllowedSSHKeyBlob(ids, keyBlob) {
+			return nil, errors.New("requested SSH key_blob is not authorized in upstream ssh-agent")
+		}
+	}
+	sshUser, svc, alg, err := parseSSHSignData(data, keyBlob)
+	if err != nil {
+		return nil, err
+	}
+
 	requester = strings.TrimSpace(requester)
 	if requester == "" {
 		requester = "remote-agent"
@@ -261,9 +379,9 @@ func (s *gatewayServer) createSSHSignRequest(requester, context string, keyBlob,
 	if len(requester) > 64 {
 		requester = requester[:64]
 	}
-	context = strings.TrimSpace(context)
-	if len(context) > 200 {
-		context = context[:200]
+	contextStr = strings.TrimSpace(contextStr)
+	if len(contextStr) > 200 {
+		contextStr = contextStr[:200]
 	}
 	if timeoutSec <= 0 {
 		timeoutSec = s.cfg.ApprovalTimeout
@@ -279,11 +397,11 @@ func (s *gatewayServer) createSSHSignRequest(requester, context string, keyBlob,
 	if err != nil {
 		return nil, err
 	}
-	sshUser, svc, alg := parseSSHSignData(data)
 	sum := sha256.Sum256(data)
-	spec := &sshSignSpec{
+	req := newApprovalReq("ssh-"+id, tok, kindSSHSign, requester, time.Now().Add(time.Duration(timeoutSec)*time.Second))
+	req.SSHSpec = &sshSignSpec{
 		Requester:   requester,
-		Context:     context,
+		Context:     contextStr,
 		SSHUser:     sshUser,
 		Service:     svc,
 		Algorithm:   alg,
@@ -293,24 +411,9 @@ func (s *gatewayServer) createSSHSignRequest(requester, context string, keyBlob,
 		DataToSign:  append([]byte(nil), data...),
 		Flags:       flags,
 	}
-	req := &approvalReq{
-		ID:        "ssh-" + id,
-		Token:     tok,
-		Kind:      kindSSHSign,
-		CreatedAt: time.Now(),
-		Deadline:  time.Now().Add(time.Duration(timeoutSec) * time.Second),
-		Requester: requester,
-		SSHSpec:   spec,
-		state:     statePending,
-		done:      make(chan string, 1),
-	}
-	msgID, err := s.tg.sendApprovalCard(req)
-	if err != nil {
+	if err := s.deliverApprovalCard(req); err != nil {
 		return nil, err
 	}
-	req.setMessageID(msgID)
-	s.mgr.add(req)
-	s.scheduleTimeout(req)
 	log.Printf("created ssh_sign request id=%s user=%s svc=%s requester=%s", req.ID, sshUser, svc, requester)
 	return req, nil
 }
@@ -362,7 +465,8 @@ func (s *gatewayServer) createGPGSignRequest(mode, label, reason, requester stri
 		return nil, err
 	}
 	sum := sha256.Sum256(payload)
-	spec := &gpgSignSpec{
+	req := newApprovalReq("gpg-"+id, tok, kindGPGSign, requester, time.Now().Add(time.Duration(timeoutSec)*time.Second))
+	req.GPGSpec = &gpgSignSpec{
 		Mode:      mode,
 		Label:     label,
 		Reason:    reason,
@@ -372,24 +476,9 @@ func (s *gatewayServer) createGPGSignRequest(mode, label, reason, requester stri
 		Preview:   sanitizePreview(payload),
 		Payload:   append([]byte(nil), payload...),
 	}
-	req := &approvalReq{
-		ID:        "gpg-" + id,
-		Token:     tok,
-		Kind:      kindGPGSign,
-		CreatedAt: time.Now(),
-		Deadline:  time.Now().Add(time.Duration(timeoutSec) * time.Second),
-		Requester: requester,
-		GPGSpec:   spec,
-		state:     statePending,
-		done:      make(chan string, 1),
-	}
-	msgID, err := s.tg.sendApprovalCard(req)
-	if err != nil {
+	if err := s.deliverApprovalCard(req); err != nil {
 		return nil, err
 	}
-	req.setMessageID(msgID)
-	s.mgr.add(req)
-	s.scheduleTimeout(req)
 	log.Printf("created gpg_sign request id=%s mode=%s label=%s size=%d requester=%s", req.ID, mode, label, len(payload), requester)
 	return req, nil
 }
@@ -422,24 +511,11 @@ func (s *gatewayServer) createRepoRequest(requester string, timeoutSec int) (*ap
 	if requester == "" {
 		requester = "cli"
 	}
-	req := &approvalReq{
-		ID:        "repo-" + id,
-		Token:     tok,
-		Kind:      kindRepoPublish,
-		CreatedAt: time.Now(),
-		Deadline:  time.Now().Add(time.Duration(timeoutSec) * time.Second),
-		Requester: requester,
-		Packages:  pkgs,
-		state:     statePending,
-		done:      make(chan string, 1),
-	}
-	msgID, err := s.tg.sendApprovalCard(req)
-	if err != nil {
+	req := newApprovalReq("repo-"+id, tok, kindRepoPublish, requester, time.Now().Add(time.Duration(timeoutSec)*time.Second))
+	req.Packages = pkgs
+	if err := s.deliverApprovalCard(req); err != nil {
 		return nil, err
 	}
-	req.setMessageID(msgID)
-	s.mgr.add(req)
-	s.scheduleTimeout(req)
 	log.Printf("created repo_publish request id=%s pkgs=%d requester=%s", req.ID, len(pkgs), requester)
 	return req, nil
 }
@@ -471,11 +547,19 @@ func (s *gatewayServer) verifyWebAuth(req *approvalReq, token, initData string) 
 
 func (s *gatewayServer) handlePassphraseError(w http.ResponseWriter, req *approvalReq, err error, failPrefix string) {
 	if errors.Is(err, errInvalidPassphrase) {
-		rem, locked := req.recordBadPassword()
+		rem, locked, newlyLocked, expiredNow := req.recordBadPassword()
 		if locked {
-			s.tg.updateCardStatus(req, "🔒 密码连续错误已达上限，审批单自动作废")
+			if newlyLocked {
+				s.tg.updateCardStatus(req, "🔒 密码连续错误已达上限，批条自动作废")
+			} else if expiredNow {
+				s.tg.updateCardStatus(req, "⏱️ 批条已超时失效")
+			}
+			msg := "密码错误次数过多或批条已终结，本单已作废"
+			if expiredNow {
+				msg = "批条已超时失效"
+			}
 			writeJSONResp(w, http.StatusForbidden, map[string]any{
-				"error":     "密码错误次数过多，本审批单已锁定作废",
+				"error":     msg,
 				"retryable": false,
 			})
 			return
@@ -486,8 +570,9 @@ func (s *gatewayServer) handlePassphraseError(w http.ResponseWriter, req *approv
 		})
 		return
 	}
-	req.finalize(stateFailed, err.Error(), "")
-	s.tg.updateCardStatus(req, "❌ "+failPrefix+": <code>"+html.EscapeString(err.Error())+"</code>")
+	if req.finalize(stateFailed, err.Error(), "") {
+		s.tg.updateCardStatus(req, "❌ "+failPrefix+": <code>"+html.EscapeString(err.Error())+"</code>")
+	}
 	writeJSONResp(w, http.StatusInternalServerError, map[string]any{
 		"error":     err.Error(),
 		"retryable": false,
@@ -498,6 +583,7 @@ func (s *gatewayServer) webHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/app", func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 		setSecurityHeaders(w)
 		if r.Method != http.MethodGet {
 			http.NotFound(w, r)
@@ -516,20 +602,28 @@ func (s *gatewayServer) webHandler() http.Handler {
 	})
 
 	mux.HandleFunc("/api/request", func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 		setSecurityHeaders(w)
-		if r.Method != http.MethodGet {
+		if r.Method != http.MethodPost {
 			writeJSONResp(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 			return
 		}
-		id := r.URL.Query().Get("id")
-		tok := r.URL.Query().Get("t")
-		initData := r.Header.Get("X-Telegram-Init-Data")
-		req, ok := s.mgr.get(id)
-		if !ok {
-			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": "审批单不存在或已过期"})
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		var body struct {
+			ID       string `json:"id"`
+			Token    string `json:"token"`
+			InitData string `json:"init_data"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "bad json"})
 			return
 		}
-		if err := s.verifyWebAuth(req, tok, initData); err != nil {
+		req, ok := s.mgr.get(body.ID)
+		if !ok {
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": "批条单不存在或已过期"})
+			return
+		}
+		if err := s.verifyWebAuth(req, body.Token, body.InitData); err != nil {
 			writeJSONResp(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 			return
 		}
@@ -552,6 +646,8 @@ func (s *gatewayServer) webHandler() http.Handler {
 	})
 
 	mux.HandleFunc("/api/approve", func(w http.ResponseWriter, r *http.Request) {
+		// Allow up to 15 minutes for repo_publish (repo-add + rclone sync) without WriteTimeout truncation.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Minute))
 		setSecurityHeaders(w)
 		if r.Method != http.MethodPost {
 			writeJSONResp(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -570,19 +666,30 @@ func (s *gatewayServer) webHandler() http.Handler {
 		}
 		req, ok := s.mgr.get(body.ID)
 		if !ok {
-			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": "审批单不存在或已过期"})
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": "批条单不存在或已过期"})
 			return
 		}
 		if err := s.verifyWebAuth(req, body.Token, body.InitData); err != nil {
 			writeJSONResp(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := req.beginExecution(); err != nil {
+		snap, expiredNow, err := req.beginExecution()
+		if err != nil {
+			if expiredNow {
+				s.tg.updateCardStatus(req, "⏱️ 批条已超时失效")
+			}
 			writeJSONResp(w, http.StatusConflict, map[string]any{"error": err.Error()})
 			return
 		}
+		defer snap.wipe()
+
 		if body.Passphrase == "" {
-			rem, locked := req.recordBadPassword()
+			rem, locked, newlyLocked, expiredNow := req.recordBadPassword()
+			if newlyLocked {
+				s.tg.updateCardStatus(req, "🔒 密码连续错误已达上限，批条自动作废")
+			} else if expiredNow {
+				s.tg.updateCardStatus(req, "⏱️ 批条已超时失效")
+			}
 			writeJSONResp(w, http.StatusBadRequest, map[string]any{
 				"error":     fmt.Sprintf("密码不能为空（剩余 %d 次机会）", rem),
 				"retryable": !locked,
@@ -593,49 +700,76 @@ func (s *gatewayServer) webHandler() http.Handler {
 		pass := body.Passphrase
 		body.Passphrase = ""
 
+		var (
+			resultStr  string
+			signErr    error
+			okMsg      string
+			cardNotice string
+			failPrefix string
+		)
+		withSignLock := func(fn func() error) error {
+			s.signMu.Lock()
+			defer s.signMu.Unlock()
+			if s.shuttingDown.Load() || req.ctx.Err() != nil {
+				return context.Canceled
+			}
+			return fn()
+		}
+
 		switch req.Kind {
 		case kindSSHSign:
-			sigB64, err := s.sshSignFn(s.cfg, req.SSHSpec, pass)
-			pass = ""
-			if err != nil {
-				s.handlePassphraseError(w, req, err, "SSH 签名失败")
-				return
-			}
-			msg := fmt.Sprintf("已授权 %s (%s) 单次 SSH 签名", req.SSHSpec.SSHUser, req.SSHSpec.Service)
-			req.finalize(stateApproved, msg, sigB64)
-			s.tg.updateCardStatus(req, "✅ "+html.EscapeString(msg)+"\n🔒 SSH 子密钥缓存已清除")
-			writeJSONResp(w, http.StatusOK, map[string]any{"status": stateApproved, "message": msg})
-
+			signErr = withSignLock(func() error {
+				var e error
+				resultStr, e = s.sshSignFn(req.ctx, s.cfg, snap.SSH, pass)
+				return e
+			})
+			okMsg = fmt.Sprintf("已批条放行 %s (%s) 单次 SSH 签名", snap.SSH.SSHUser, snap.SSH.Service)
+			cardNotice = "✅ " + html.EscapeString(okMsg) + "\n🔒 SSH 子密钥缓存已清零"
+			failPrefix = "SSH 签名失败"
 		case kindGPGSign:
-			sig, err := s.gpgSignFn(s.cfg, req.GPGSpec, pass)
-			pass = ""
-			if err != nil {
-				s.handlePassphraseError(w, req, err, "GPG 签名失败")
-				return
-			}
-			msg := fmt.Sprintf("已签署 %s (%s)", req.GPGSpec.Label, req.GPGSpec.Mode)
-			req.finalize(stateApproved, msg, sig)
-			s.tg.updateCardStatus(req, "✅ "+html.EscapeString(msg)+"\n🔒 GPG 签名缓存已清除")
-			writeJSONResp(w, http.StatusOK, map[string]any{"status": stateApproved, "message": msg})
-
+			signErr = withSignLock(func() error {
+				var e error
+				resultStr, e = s.gpgSignFn(req.ctx, s.cfg, snap.GPG, pass)
+				return e
+			})
+			okMsg = fmt.Sprintf("已批条签署 %s (%s)", snap.GPG.Label, snap.GPG.Mode)
+			cardNotice = "✅ " + html.EscapeString(okMsg) + "\n🔒 GPG 签名缓存已清零"
+			failPrefix = "GPG 签名失败"
 		case kindRepoPublish:
-			summary, err := s.publishFn(s.cfg, req.Packages, pass)
-			pass = ""
-			if err != nil {
-				s.handlePassphraseError(w, req, err, "发布失败")
+			s.repoMu.Lock()
+			resultStr, signErr = s.publishFn(req.ctx, s.cfg, snap.Pkgs, pass, withSignLock)
+			s.repoMu.Unlock()
+			okMsg = resultStr
+			resultStr = ""
+			cardNotice = "✅ " + html.EscapeString(okMsg) + "\n🔒 GPG 签名缓存已清零"
+			failPrefix = "发布失败"
+		default:
+			signErr = errors.New("unsupported request kind")
+			failPrefix = "不支持的请求类型"
+		}
+		pass = ""
+
+		if signErr != nil {
+			if errors.Is(signErr, context.Canceled) {
+				writeJSONResp(w, http.StatusConflict, map[string]any{"error": "批条已中止或作废", "retryable": false})
 				return
 			}
-			req.finalize(stateApproved, summary, "")
-			s.tg.updateCardStatus(req, "✅ "+html.EscapeString(summary)+"\n🔒 GPG 签名缓存已清除")
-			writeJSONResp(w, http.StatusOK, map[string]any{"status": stateApproved, "message": summary})
-
-		default:
-			req.finalize(stateFailed, "unsupported request kind", "")
-			writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "unsupported kind"})
+			s.handlePassphraseError(w, req, signErr, failPrefix)
+			return
 		}
+		if !req.finalize(stateApproved, okMsg, resultStr) {
+			writeJSONResp(w, http.StatusConflict, map[string]any{
+				"error":     "批条在签名期间已被拒绝、锁定或超时作废",
+				"retryable": false,
+			})
+			return
+		}
+		s.tg.updateCardStatus(req, cardNotice)
+		writeJSONResp(w, http.StatusOK, map[string]any{"status": stateApproved, "message": okMsg})
 	})
 
 	mux.HandleFunc("/api/deny", func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 		setSecurityHeaders(w)
 		if r.Method != http.MethodPost {
 			writeJSONResp(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -653,7 +787,7 @@ func (s *gatewayServer) webHandler() http.Handler {
 		}
 		req, ok := s.mgr.get(body.ID)
 		if !ok {
-			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": "审批单不存在"})
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"error": "批条单不存在"})
 			return
 		}
 		if err := s.verifyWebAuth(req, body.Token, body.InitData); err != nil {
@@ -679,8 +813,8 @@ func (s *gatewayServer) rpcHandler(requireBearer bool) http.Handler {
 	authWrap := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if requireBearer {
-				hdr := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-				if s.cfg.RPCSharedToken == "" || !constantTimeEqual(hdr, s.cfg.RPCSharedToken) {
+				tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+				if !ok || s.cfg.RPCSharedToken == "" || !constantTimeEqual(tok, s.cfg.RPCSharedToken) {
 					writeJSONResp(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 					return
 				}
@@ -690,6 +824,10 @@ func (s *gatewayServer) rpcHandler(requireBearer bool) http.Handler {
 	}
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if requireBearer {
+			writeJSONResp(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
 		writeJSONResp(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"pending": s.mgr.pendingCount(),
@@ -739,7 +877,11 @@ func (s *gatewayServer) rpcHandler(requireBearer bool) http.Handler {
 		}
 		req, err := s.createSSHSignRequest(body.Requester, body.Context, keyBlob, data, body.Flags, body.TimeoutSeconds)
 		if err != nil {
-			writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			status := http.StatusBadRequest
+			if errors.Is(err, errTooManyPending) {
+				status = http.StatusTooManyRequests
+			}
+			writeJSONResp(w, status, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSONResp(w, http.StatusOK, map[string]any{
@@ -774,7 +916,11 @@ func (s *gatewayServer) rpcHandler(requireBearer bool) http.Handler {
 		}
 		req, err := s.createGPGSignRequest(body.Mode, body.Label, body.Reason, body.Requester, payload, body.TimeoutSeconds)
 		if err != nil {
-			writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			status := http.StatusBadRequest
+			if errors.Is(err, errTooManyPending) {
+				status = http.StatusTooManyRequests
+			}
+			writeJSONResp(w, status, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSONResp(w, http.StatusOK, map[string]any{
@@ -793,10 +939,17 @@ func (s *gatewayServer) rpcHandler(requireBearer bool) http.Handler {
 			Requester      string `json:"requester"`
 			TimeoutSeconds int    `json:"timeout_seconds"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "bad json"})
+			return
+		}
 		req, err := s.createRepoRequest(body.Requester, body.TimeoutSeconds)
 		if err != nil {
-			writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			status := http.StatusBadRequest
+			if errors.Is(err, errTooManyPending) {
+				status = http.StatusTooManyRequests
+			}
+			writeJSONResp(w, status, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSONResp(w, http.StatusOK, map[string]any{
@@ -828,19 +981,23 @@ func (s *gatewayServer) rpcHandler(requireBearer bool) http.Handler {
 		if waitSec <= 0 {
 			waitSec = 310
 		}
-		if waitSec > 1860 {
-			waitSec = 1860
+		if waitSec > 2760 {
+			waitSec = 2760
 		}
 		state, msg, sig, _, _ := req.snapshot()
 		if state != statePending && state != stateRunning {
 			writeJSONResp(w, http.StatusOK, map[string]any{"status": state, "message": msg, "signature": sig})
 			return
 		}
+		timer := time.NewTimer(time.Duration(waitSec) * time.Second)
+		defer timer.Stop()
 		select {
 		case <-req.done:
 			state, msg, sig, _, _ = req.snapshot()
 			writeJSONResp(w, http.StatusOK, map[string]any{"status": state, "message": msg, "signature": sig})
-		case <-time.After(time.Duration(waitSec) * time.Second):
+		case <-r.Context().Done():
+			return
+		case <-timer.C:
 			writeJSONResp(w, http.StatusOK, map[string]any{"status": "wait_timeout"})
 		}
 	}))
@@ -848,13 +1005,19 @@ func (s *gatewayServer) rpcHandler(requireBearer bool) http.Handler {
 	return mux
 }
 
-func (s *gatewayServer) watchIncomingLoop() {
+func (s *gatewayServer) watchIncomingLoop(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	lastSeen := ""
+	lastRequestedSig := ""
 	stableSince := time.Time{}
 
-	for range ticker.C {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 		entries, err := os.ReadDir(s.cfg.RepoIncomingDir)
 		if err != nil {
 			continue
@@ -873,6 +1036,9 @@ func (s *gatewayServer) watchIncomingLoop() {
 		}
 		if hasTmp || len(rawNames) == 0 {
 			lastSeen = ""
+			if len(rawNames) == 0 {
+				lastRequestedSig = ""
+			}
 			continue
 		}
 		pkgs, err := scanIncomingPackages(s.cfg.RepoIncomingDir)
@@ -889,9 +1055,10 @@ func (s *gatewayServer) watchIncomingLoop() {
 		if time.Since(stableSince) < time.Duration(s.cfg.WatchStableSec)*time.Second {
 			continue
 		}
-		if s.mgr.hasPendingRepoSignature(sig) {
+		if sig == lastRequestedSig || s.mgr.hasPendingRepoSignature(sig) {
 			continue
 		}
+		lastRequestedSig = sig
 		if _, err := s.createRepoRequest("auto-watch", s.cfg.ApprovalTimeout); err != nil {
 			log.Printf("auto-watch createRepoRequest failed: %v", err)
 		}
@@ -911,7 +1078,7 @@ func (s *gatewayServer) handleTelegramUpdate(upd tgUpdate) {
 		}
 		req, exists := s.mgr.get(reqID)
 		if !exists {
-			s.tg.answerCallback(cb.ID, "请求不存在或已过期", false)
+			s.tg.answerCallback(cb.ID, "批条单不存在或已过期", false)
 			return
 		}
 		if req.finalize(stateDenied, "denied via Telegram button", "") {
@@ -933,25 +1100,35 @@ func (s *gatewayServer) handleTelegramUpdate(upd tgUpdate) {
 				extra = fmt.Sprintf("\n待签包数: <code>%d</code>", len(pkgs))
 			}
 			_ = s.tg.sendText(fmt.Sprintf(
-				"<b>🛡️ PiTiao (批条) 状态</b>\n待审批请求: <code>%d</code>%s",
+				"<b>🛡️ PiTiao (批条) 状态</b>\n待审批批条: <code>%d</code>%s",
 				s.mgr.pendingCount(), extra,
 			))
 		case strings.HasPrefix(text, "/publish"):
-			if _, err := s.createRepoRequest("telegram:/publish", s.cfg.ApprovalTimeout); err != nil {
-				_ = s.tg.sendText("ℹ️ " + html.EscapeString(err.Error()))
-			}
+			go func() {
+				if _, err := s.createRepoRequest("telegram:/publish", s.cfg.ApprovalTimeout); err != nil {
+					_ = s.tg.sendText("ℹ️ " + html.EscapeString(err.Error()))
+				}
+			}()
 		case strings.HasPrefix(text, "/lock"):
 			cancelled := s.mgr.cancelAllPending("locked by operator")
 			for _, req := range cancelled {
 				s.tg.updateCardStatus(req, "🔒 管理员执行 /lock，已中止")
 			}
-			_ = exec.Command("gpg-connect-agent", "reloadagent", "/bye").Run()
-			_ = s.tg.sendText(fmt.Sprintf("🔒 已锁定 GPG agent 并作废 <code>%d</code> 个待审批请求", len(cancelled)))
+			s.signMu.Lock()
+			reloadErr := s.reloadFn(context.Background())
+			s.signMu.Unlock()
+			if reloadErr != nil {
+				_ = s.tg.sendText(fmt.Sprintf("⚠️ 已作废 <code>%d</code> 个批条，但 gpg-agent 重载失败: <code>%s</code>",
+					len(cancelled), html.EscapeString(reloadErr.Error())))
+			} else {
+				_ = s.tg.sendText(fmt.Sprintf("🔒 已锁定 GPG agent 并作废 <code>%d</code> 个待审批批条", len(cancelled)))
+			}
 		}
 	}
 }
 
 func main() {
+	syscall.Umask(0o077)
 	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatalf("config error: %v", err)
@@ -964,29 +1141,39 @@ func main() {
 	tg := newTGClient(cfg.BotToken, cfg.AllowedChatID, cfg.AllowedUserID, cfg.PublicBaseURL)
 	srv := newGatewayServer(cfg, tg)
 
-	if err := os.MkdirAll(filepath.Dir(cfg.RPCSocketPath), 0o700); err != nil {
-		log.Fatalf("mkdir rpc socket dir: %v", err)
+	if err := ensurePrivateDir(filepath.Dir(cfg.RPCSocketPath)); err != nil {
+		log.Fatalf("prepare rpc socket dir: %v", err)
 	}
 	_ = os.Remove(cfg.RPCSocketPath)
 	unixLn, err := net.Listen("unix", cfg.RPCSocketPath)
 	if err != nil {
 		log.Fatalf("listen unix rpc: %v", err)
 	}
-	_ = os.Chmod(cfg.RPCSocketPath, 0o600)
+	if err := os.Chmod(cfg.RPCSocketPath, 0o600); err != nil {
+		log.Fatalf("chmod unix rpc: %v", err)
+	}
+	unixHTTP := &http.Server{
+		Handler:           srv.rpcHandler(false),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	go func() {
-		httpSrv := &http.Server{Handler: srv.rpcHandler(false), ReadHeaderTimeout: 10 * time.Second}
 		log.Printf("Unix RPC listening on %s", cfg.RPCSocketPath)
-		if err := httpSrv.Serve(unixLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := unixHTTP.Serve(unixLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			log.Fatalf("unix rpc error: %v", err)
 		}
 	}()
 
+	var sshLn net.Listener
 	if cfg.SSHAgentProxySocket != "" {
-		if err := srv.serveLocalSSHAgentSocket(cfg.SSHAgentProxySocket); err != nil {
+		sshLn, err = srv.serveLocalSSHAgentSocket(cfg.SSHAgentProxySocket)
+		if err != nil {
 			log.Fatalf("gated ssh-agent proxy error: %v", err)
 		}
 	}
 
+	var tcpSrvs []*http.Server
 	if cfg.RPCTCPListenAddr != "" {
 		if cfg.RPCSharedToken == "" {
 			log.Fatalf("RPC_SHARED_TOKEN is required when RPC_TCP_LISTEN_ADDR is set")
@@ -996,52 +1183,82 @@ func main() {
 			if addr == "" {
 				continue
 			}
-			go func(listenAddr string) {
-				tcpSrv := &http.Server{
-					Addr:              listenAddr,
-					Handler:           srv.rpcHandler(true),
-					ReadHeaderTimeout: 10 * time.Second,
-					TLSConfig: &tls.Config{
-						MinVersion:     tls.VersionTLS13,
-						GetCertificate: reloader.getCertificate,
-					},
-				}
+			tcpSrv := &http.Server{
+				Addr:              addr,
+				Handler:           srv.rpcHandler(true),
+				ReadHeaderTimeout: 10 * time.Second,
+				ReadTimeout:       15 * time.Second,
+				IdleTimeout:       120 * time.Second,
+				TLSConfig: &tls.Config{
+					MinVersion:     tls.VersionTLS13,
+					GetCertificate: reloader.getCertificate,
+				},
+			}
+			tcpSrvs = append(tcpSrvs, tcpSrv)
+			go func(listenAddr string, s *http.Server) {
 				log.Printf("Remote Agent TLS RPC listening on %s", listenAddr)
-				if err := tcpSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				if err := s.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					log.Fatalf("remote tcp rpc error (%s): %v", listenAddr, err)
 				}
-			}(addr)
+			}(addr, tcpSrv)
 		}
 	}
 
+	webSrv := &http.Server{
+		Addr:              cfg.WebListenAddr,
+		Handler:           srv.webHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		TLSConfig: &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: reloader.getCertificate,
+		},
+	}
 	go func() {
-		webSrv := &http.Server{
-			Addr:              cfg.WebListenAddr,
-			Handler:           srv.webHandler(),
-			ReadHeaderTimeout: 10 * time.Second,
-			TLSConfig: &tls.Config{
-				MinVersion:     tls.VersionTLS12,
-				GetCertificate: reloader.getCertificate,
-			},
-		}
 		log.Printf("HTTPS Telegram Mini App listening on %s (public=%s)", cfg.WebListenAddr, cfg.PublicBaseURL)
 		if err := webSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("web server error: %v", err)
 		}
 	}()
 
+	rootCtx, rootCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer rootCancel()
+
+	// Periodic background GC for finalized approval requests.
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-rootCtx.Done():
+				return
+			case <-ticker.C:
+				srv.mgr.gc()
+			}
+		}
+	}()
+
 	if cfg.WatchIncoming && cfg.RepoIncomingDir != "" && cfg.RepoRoot != "" {
 		log.Printf("auto-watching %s (stable=%ds)", cfg.RepoIncomingDir, cfg.WatchStableSec)
-		go srv.watchIncomingLoop()
+		go srv.watchIncomingLoop(rootCtx)
 	}
 
 	log.Printf("Telegram polling started (allowed_user=%d chat=%d)", cfg.AllowedUserID, cfg.AllowedChatID)
 	offset := int64(0)
-	for {
-		updates, nextOffset, err := tg.getUpdates(offset)
+	for rootCtx.Err() == nil {
+		updates, nextOffset, err := tg.getUpdates(rootCtx, offset)
 		if err != nil {
+			if rootCtx.Err() != nil {
+				break
+			}
 			log.Printf("getUpdates error: %v", err)
-			time.Sleep(3 * time.Second)
+			timer := time.NewTimer(3 * time.Second)
+			select {
+			case <-rootCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
 			continue
 		}
 		offset = nextOffset
@@ -1049,4 +1266,31 @@ func main() {
 			srv.handleTelegramUpdate(upd)
 		}
 	}
+
+	// Synchronous graceful shutdown in main():
+	// 1. Set shuttingDown barrier so no queued approver can enter gpg-agent after reloadagent.
+	// 2. Close all inbound servers/listeners first.
+	// 3. Atomically close approvalManager and cancel all active requests.
+	// 4. Acquire signMu, lock gpg-agent via reloadagent, and keep signMu held through exit.
+	log.Printf("shutdown signal received; closing listeners, locking gpg-agent, and cleaning up sockets")
+	srv.shuttingDown.Store(true)
+	_ = webSrv.Close()
+	for _, ts := range tcpSrvs {
+		_ = ts.Close()
+	}
+	_ = unixHTTP.Close()
+	_ = unixLn.Close()
+	if sshLn != nil {
+		_ = sshLn.Close()
+	}
+	srv.mgr.closeAndCancelAll("gateway shutting down")
+	srv.signMu.Lock()
+	if err := srv.reloadFn(context.Background()); err != nil {
+		log.Printf("warn: reloadagent on shutdown failed: %v", err)
+	}
+	_ = os.Remove(cfg.RPCSocketPath)
+	if sshLn != nil {
+		_ = os.Remove(cfg.SSHAgentProxySocket)
+	}
+	// Intentionally keep srv.signMu locked until main() returns so no late goroutine touches gpg-agent.
 }

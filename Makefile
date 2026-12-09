@@ -13,12 +13,12 @@ test-go: ## Run Go vet and race-enabled unit tests
 	go vet ./...
 	go test -count=1 -v -race ./...
 
-test-py: ## Syntax-check and run Python client protocol tests
-	python3 -m py_compile scripts/remote-ssh-agent scripts/remote-gpg-sign scripts/approve-repo
-	python3 scripts/test_clients.py -v
+test-py: ## Syntax-check and run Python client protocol tests (no __pycache__ pollution)
+	python3 -B -c "import ast, pathlib; [ast.parse(pathlib.Path(p).read_text(encoding='utf-8'), filename=p) for p in ('scripts/remote-ssh-agent', 'scripts/remote-gpg-sign', 'scripts/approve-repo')]"
+	python3 -B scripts/test_clients.py -v
 
 test-guardrails: ## Run sanitization, binary allowlist, SVG XML, and docs link checks
-	python3 scripts/test_repo_guardrails.py -v
+	python3 -B scripts/test_repo_guardrails.py -v
 
 test: test-go test-py test-guardrails ## Run all offline tests
 

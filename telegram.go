@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +12,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-	"bytes"
 )
 
 type tgUpdateResponse struct {
@@ -53,6 +54,7 @@ type tgSendResp struct {
 }
 
 type tgClient struct {
+	token      string
 	baseURL    string
 	chatID     int64
 	userID     int64
@@ -63,6 +65,7 @@ type tgClient struct {
 
 func newTGClient(token string, chatID, userID int64, publicBase string) *tgClient {
 	return &tgClient{
+		token:      token,
 		baseURL:    "https://api.telegram.org/bot" + token,
 		chatID:     chatID,
 		userID:     userID,
@@ -70,6 +73,27 @@ func newTGClient(token string, chatID, userID int64, publicBase string) *tgClien
 		pollHTTP:   &http.Client{Timeout: 35 * time.Second},
 		apiHTTP:    &http.Client{Timeout: 15 * time.Second},
 	}
+}
+
+// sanitizeError strips *url.Error URLs and redacts the bot token so credentials
+// can never leak into logs or RPC HTTP error responses.
+func (c *tgClient) sanitizeError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		msg := ue.Err.Error()
+		if c != nil && c.token != "" {
+			msg = strings.ReplaceAll(msg, c.token, "[REDACTED]")
+		}
+		return fmt.Errorf("telegram %s failed: %s", op, msg)
+	}
+	msg := err.Error()
+	if c != nil && c.token != "" {
+		msg = strings.ReplaceAll(msg, c.token, "[REDACTED]")
+	}
+	return fmt.Errorf("telegram %s failed: %s", op, msg)
 }
 
 func (c *tgClient) miniAppURL(req *approvalReq) string {
@@ -96,8 +120,8 @@ func formatRequestHTML(req *approvalReq, statusLine string) string {
 	switch req.Kind {
 	case kindSSHSign:
 		if s := req.SSHSpec; s != nil {
-			b.WriteString("<b>🔐 SSH Agent 签名审批</b>\n")
-			b.WriteString(fmt.Sprintf("请求单: <code>%s</code> · 来源: <code>%s</code>\n\n",
+			b.WriteString("<b>🔐 PiTiao · SSH Agent 签名审批</b>\n")
+			b.WriteString(fmt.Sprintf("批条单: <code>%s</code> · 来源: <code>%s</code>\n\n",
 				html.EscapeString(req.ID), html.EscapeString(s.Requester)))
 			b.WriteString(fmt.Sprintf("• SSH 用户: <code>%s</code> (%s)\n",
 				html.EscapeString(s.SSHUser), html.EscapeString(s.Service)))
@@ -113,8 +137,8 @@ func formatRequestHTML(req *approvalReq, statusLine string) string {
 			if len(shortHash) > 16 {
 				shortHash = shortHash[:16]
 			}
-			b.WriteString("<b>✍️ 远程 GPG 签名审批</b>\n")
-			b.WriteString(fmt.Sprintf("请求单: <code>%s</code> · 来源: <code>%s</code>\n\n",
+			b.WriteString("<b>✍️ PiTiao · 远程 GPG 签名审批</b>\n")
+			b.WriteString(fmt.Sprintf("批条单: <code>%s</code> · 来源: <code>%s</code>\n\n",
 				html.EscapeString(req.ID), html.EscapeString(g.Requester)))
 			b.WriteString(fmt.Sprintf("• 对象: <code>%s</code> (%s, %s)\n",
 				html.EscapeString(g.Label), html.EscapeString(g.Mode), formatBytes(int64(g.Size))))
@@ -122,8 +146,8 @@ func formatRequestHTML(req *approvalReq, statusLine string) string {
 			b.WriteString(fmt.Sprintf("• 原因: %s\n", html.EscapeString(g.Reason)))
 		}
 	case kindRepoPublish:
-		b.WriteString("<b>📦 Arch Repo 签名发布审批</b>\n")
-		b.WriteString(fmt.Sprintf("请求单: <code>%s</code> · 来源: <code>%s</code>\n\n",
+		b.WriteString("<b>📦 PiTiao · Arch Repo 签名发布审批</b>\n")
+		b.WriteString(fmt.Sprintf("批条单: <code>%s</code> · 来源: <code>%s</code>\n\n",
 			html.EscapeString(req.ID), html.EscapeString(req.Requester)))
 		for _, p := range req.Packages {
 			shortHash := p.SHA256
@@ -147,8 +171,11 @@ func (c *tgClient) sendApprovalCard(req *approvalReq) (int64, error) {
 		return 0, nil
 	}
 	ttlSec := int(time.Until(req.Deadline).Seconds())
-	status := fmt.Sprintf("⏳ 请在 %d 秒内点击下方按钮审批（密码直连宿主机 HTTPS，不经 Telegram）", ttlSec)
-	btnLabel := "🔓 打开审批页（输入 GPG 密码）"
+	if ttlSec < 0 {
+		ttlSec = 0
+	}
+	status := fmt.Sprintf("⏳ 请在 %d 秒内点击下方按钮批条（密码直连宿主机 HTTPS，不经 Telegram Bot）", ttlSec)
+	btnLabel := "🔓 打开批条页（输入 GPG 密码）"
 
 	payload := map[string]any{
 		"chat_id":    c.chatID,
@@ -177,7 +204,7 @@ func (c *tgClient) sendApprovalCard(req *approvalReq) (int64, error) {
 	}
 	var parsed tgSendResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return 0, err
+		return 0, c.sanitizeError("sendMessage", err)
 	}
 	if !parsed.OK || parsed.Result.MessageID == 0 {
 		return 0, errors.New("telegram sendMessage returned invalid message_id")
@@ -224,23 +251,27 @@ func (c *tgClient) answerCallback(cbID, text string, alert bool) {
 	})
 }
 
-func (c *tgClient) getUpdates(offset int64) ([]tgUpdate, int64, error) {
+func (c *tgClient) getUpdates(ctx context.Context, offset int64) ([]tgUpdate, int64, error) {
 	u := fmt.Sprintf("%s/getUpdates?timeout=25&offset=%d", c.baseURL, offset)
-	resp, err := c.pollHTTP.Get(u)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, offset, err
+		return nil, offset, c.sanitizeError("getUpdates", err)
+	}
+	resp, err := c.pollHTTP.Do(req)
+	if err != nil {
+		return nil, offset, c.sanitizeError("getUpdates", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, offset, err
+		return nil, offset, c.sanitizeError("getUpdates", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, offset, fmt.Errorf("getUpdates http %d", resp.StatusCode)
+		return nil, offset, fmt.Errorf("telegram getUpdates http %d", resp.StatusCode)
 	}
 	var parsed tgUpdateResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, offset, err
+		return nil, offset, c.sanitizeError("getUpdates", err)
 	}
 	if !parsed.OK {
 		return nil, offset, errors.New("telegram returned ok=false")
@@ -261,15 +292,19 @@ func (c *tgClient) postJSON(path string, payload map[string]any) ([]byte, error)
 	}
 	resp, err := c.apiHTTP.Post(c.baseURL+path, "application/json", bytes.NewReader(b))
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeError(path, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeError(path, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("telegram %s http %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		safeBody := strings.TrimSpace(string(body))
+		if c.token != "" {
+			safeBody = strings.ReplaceAll(safeBody, c.token, "[REDACTED]")
+		}
+		return nil, fmt.Errorf("telegram %s http %d: %s", path, resp.StatusCode, safeBody)
 	}
 	return body, nil
 }

@@ -122,10 +122,11 @@ chmod 600 ~/.config/pitiao/env
 
 ### 1. Host Prerequisites (Trusted Keyring Host)
 
-Enable SSH support and preset-passphrase in `~/.gnupg/gpg-agent.conf`:
+Enable SSH support, loopback pinentry, and preset-passphrase in `~/.gnupg/gpg-agent.conf`:
 
 ```conf
 enable-ssh-support
+allow-loopback-pinentry
 allow-preset-passphrase
 ```
 
@@ -191,9 +192,9 @@ git config --global gpg.program /path/to/remote-gpg-sign
 git commit -S -m "Signed remotely via PiTiao"
 git tag -s v2.0.0 -m "Release v2.0.0"
 
-# Generic GPG detached signature
-remote-gpg-sign --mode detach-armor --label release.tar.gz --reason "Release v2.0" \
-  --in release.tar.gz --out release.tar.gz.asc
+# Generic GPG detached signature (up to 256 KiB payload; sign SHA256SUMS for large archives)
+remote-gpg-sign --mode detach-armor --label SHA256SUMS --reason "Release v2.0" \
+  --in SHA256SUMS --out SHA256SUMS.asc
 ```
 
 ### 5. Telegram Bot Commands

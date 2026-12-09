@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import ssl
+import stat
 import sys
 import urllib.parse
 
@@ -24,6 +25,8 @@ def load_env_file(path):
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
             k, v = line.split("=", 1)
             k = k.strip()
             v = v.strip()
@@ -55,6 +58,14 @@ class SNIHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
 
 
+def is_owned_socket(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+
+
 class GatewayClient:
     def __init__(self, config_path=None):
         if config_path:
@@ -70,18 +81,27 @@ class GatewayClient:
         def get(key, default=""):
             return os.environ.get(key, file_env.get(key, default)).strip()
 
-        self.url = get("GATEWAY_URL")
+        env_has_url = bool(os.environ.get("GATEWAY_URL", "").strip())
+        env_has_sock = bool(os.environ.get("GATEWAY_SOCKET", "").strip())
+
+        self.url = "" if (env_has_sock and not env_has_url) else get("GATEWAY_URL")
         self.host_override = get("GATEWAY_HOST")
         self.token = get("GATEWAY_TOKEN")
-        self.socket_path = get("GATEWAY_SOCKET")
+        self.ca_file = get("GATEWAY_CA_FILE")
+        self.socket_path = "" if (env_has_url and not env_has_sock) else get("GATEWAY_SOCKET")
         self.insecure = get("GATEWAY_INSECURE") in ("1", "true", "yes")
 
         if not self.url and not self.socket_path:
-            runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-            for sub in ("pitiao", "openclaw-secure-gateway"):
-                candidate = os.path.join(runtime_dir, sub, "rpc.sock")
-                if os.path.exists(candidate):
-                    self.socket_path = candidate
+            candidates = []
+            xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+            if xdg:
+                candidates.append(os.path.join(xdg, "pitiao", "rpc.sock"))
+                candidates.append(os.path.join(xdg, "openclaw-secure-gateway", "rpc.sock"))
+            else:
+                candidates.append(os.path.join("/tmp", f"pitiao-{os.getuid()}", "rpc.sock"))
+            for cand in candidates:
+                if is_owned_socket(cand):
+                    self.socket_path = cand
                     break
             if not self.socket_path:
                 raise RuntimeError(
@@ -110,14 +130,17 @@ class GatewayClient:
             if not self.token:
                 raise RuntimeError("GATEWAY_TOKEN is required when using HTTPS GATEWAY_URL")
             sni_host = parsed.hostname
+            if not sni_host:
+                raise RuntimeError(f"Invalid GATEWAY_URL hostname: {self.url!r}")
             port = parsed.port or 443
             connect_host = self.host_override or sni_host
-            ctx = ssl.create_default_context()
+            ctx = ssl.create_default_context(cafile=self.ca_file or None)
             if self.insecure:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
             conn = SNIHTTPSConnection(connect_host, port, sni_host, timeout=timeout, context=ctx)
-            host_header = f"{sni_host}:{port}" if parsed.port else sni_host
+            host_for_hdr = f"[{sni_host}]" if ":" in sni_host else sni_host
+            host_header = f"{host_for_hdr}:{port}" if parsed.port else host_for_hdr
             headers["Authorization"] = f"Bearer {self.token}"
 
         headers["Host"] = host_header
@@ -129,14 +152,33 @@ class GatewayClient:
             conn.close()
 
         try:
-            data = json.loads(raw.decode("utf-8")) if raw else {}
-        except Exception:
-            data = {"raw": raw.decode("utf-8", errors="replace")}
+            data = json.loads(raw.decode("utf-8")) if raw else None
+        except Exception as exc:
+            if resp.status == 200:
+                raise RuntimeError(f"gateway {method} {path} returned non-JSON 200 response: {exc}")
+            data = None
 
-        if resp.status >= 400:
-            err = data.get("error") or data.get("raw") or f"HTTP {resp.status}"
-            raise RuntimeError(f"gateway {method} {path} failed ({resp.status}): {err}")
+        if resp.status != 200:
+            err_msg = None
+            if isinstance(data, dict):
+                err_msg = data.get("error")
+            if not err_msg:
+                snippet = raw.decode("utf-8", errors="replace").strip()[:200]
+                err_msg = snippet or f"HTTP {resp.status}"
+            raise RuntimeError(f"gateway {method} {path} failed ({resp.status}): {err_msg}")
+
+        if not isinstance(data, dict):
+            raise RuntimeError(f"gateway {method} {path} returned unexpected JSON payload")
         return data
+
+
+def default_requester():
+    try:
+        user = getpass.getuser()
+    except (KeyError, OSError):
+        user = f"uid{os.getuid()}"
+    host = socket.gethostname().split(".")[0]
+    return f"{user}@{host}"
 
 
 def main(argv=None):
@@ -147,7 +189,7 @@ def main(argv=None):
     parser.add_argument("--config", help="Path to client.env config file")
     parser.add_argument(
         "--requester",
-        default=f"{getpass.getuser()}@{socket.gethostname().split('.')[0]}",
+        default=default_requester(),
         help="Requester label",
     )
     parser.add_argument("--timeout", type=int, default=300, help="Approval timeout in seconds")
@@ -164,7 +206,7 @@ def main(argv=None):
         req_id = req["request_id"]
         count = req.get("packages", 0)
         print(
-            f"[approve-repo] Approval requested ({req_id}) for {count} package(s); "
+            f"[approve-repo] Approval slip requested ({req_id}) for {count} package(s); "
             "confirm in Telegram Mini App...",
             file=sys.stderr,
             flush=True,
@@ -172,8 +214,8 @@ def main(argv=None):
         res = client.request(
             "POST",
             "/v1/wait",
-            body={"request_id": req_id, "timeout_seconds": args.timeout + 15},
-            timeout=args.timeout + 30,
+            body={"request_id": req_id, "timeout_seconds": args.timeout + 900},
+            timeout=args.timeout + 930,
         )
     except Exception as exc:
         print(f"approve-repo: {exc}", file=sys.stderr)

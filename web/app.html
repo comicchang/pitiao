@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
-  <title>OpenClaw Secure Gateway</title>
+  <title>PiTiao · 批条审批</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
@@ -11,7 +11,7 @@
       --card: var(--tg-theme-secondary-bg-color, #1f2937);
       --text: var(--tg-theme-text-color, #f3f4f6);
       --hint: var(--tg-theme-hint-color, #9ca3af);
-      --accent: var(--tg-theme-button-color, #2563eb);
+      --accent: var(--tg-theme-button-color, #ef4444);
       --accent-text: var(--tg-theme-button-text-color, #ffffff);
       --danger: #dc2626;
       --border: rgba(148, 163, 184, 0.22);
@@ -34,7 +34,7 @@
       border-radius: 999px;
       font-size: 12px;
       font-weight: 600;
-      background: rgba(37, 99, 235, 0.16);
+      background: rgba(239, 68, 68, 0.16);
       color: var(--accent);
       margin-bottom: 10px;
     }
@@ -126,8 +126,8 @@
 </head>
 <body>
   <div class="wrap">
-    <div class="badge" id="kindBadge">🔒 TLS Direct Approval</div>
-    <h1 id="title">正在加载审批单…</h1>
+    <div class="badge" id="kindBadge">🔒 PiTiao · TLS 直连批条</div>
+    <h1 id="title">正在加载批条单…</h1>
     <p class="sub" id="subtitle">正在校验一次性令牌与 Telegram 签名身份</p>
 
     <div class="card hidden" id="detailsCard"></div>
@@ -135,11 +135,11 @@
     <form class="card hidden" id="actionForm" autocomplete="on">
       <label for="passphrase" id="passLabel">GPG 密钥密码</label>
       <input type="text" name="username" value="pitiao-gpg" autocomplete="username" class="hidden" readonly />
-      <input id="passphrase" name="password" type="password" autocomplete="current-password" placeholder="输入 GPG 密码（TLS 直达宿主机，绝不经过 Telegram）" />
-      <div class="security-note" id="secNote">• 仅对本次审批对应的单个子密钥签名，不解锁其他子密钥
+      <input id="passphrase" name="password" type="password" autocomplete="current-password" placeholder="输入 GPG 密码（TLS 直达宿主机，绝不经过 Telegram Bot）" />
+      <div class="security-note" id="secNote">• 仅对本次批条对应的单个子密钥签名，不解锁其他子密钥
 • 签名完成后立即清除 gpg-agent 内存缓存</div>
       <div class="actions">
-        <button type="submit" class="btn-primary" id="approveBtn">验证并签署</button>
+        <button type="submit" class="btn-primary" id="approveBtn">验证并批条</button>
         <button type="button" class="btn-danger" id="denyBtn">拒绝</button>
       </div>
     </form>
@@ -158,6 +158,9 @@
       const reqId = params.get("id") || "";
       const token = params.get("t") || "";
       const initData = tg ? (tg.initData || "") : "";
+      if (window.history && window.history.replaceState && window.location.search) {
+        try { window.history.replaceState(null, "", window.location.pathname); } catch (_) {}
+      }
 
       const kindBadge = document.getElementById("kindBadge");
       const titleEl = document.getElementById("title");
@@ -201,25 +204,27 @@
       async function loadRequest() {
         if (!reqId || !token) {
           titleEl.textContent = "无效链接";
-          subEl.textContent = "缺少审批单编号或一次性令牌。";
+          subEl.textContent = "缺少批条单编号或一次性令牌。";
           return;
         }
         try {
-          const resp = await fetch("/api/request?id=" + encodeURIComponent(reqId) + "&t=" + encodeURIComponent(token), {
-            headers: { "X-Telegram-Init-Data": initData }
+          const resp = await fetch("/api/request", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: reqId, token: token, init_data: initData })
           });
           const data = await resp.json();
           if (!resp.ok) {
-            titleEl.textContent = "无法打开审批单";
+            titleEl.textContent = "无法打开批条单";
             subEl.textContent = data.error || ("HTTP " + resp.status);
             return;
           }
           currentKind = data.kind;
-          detailsCard.innerHTML = "";
+          detailsCard.textContent = "";
           detailsCard.classList.remove("hidden");
 
           if (data.kind === "ssh_sign" && data.ssh) {
-            kindBadge.textContent = "🔐 SSH Agent 协议签名代理 · TLS 直连";
+            kindBadge.textContent = "🔐 PiTiao · SSH Agent 签名代理";
             titleEl.textContent = "授权本次 SSH 认证签名";
             subEl.textContent = "单号 " + data.id + " · 来源 " + data.ssh.requester + " · 剩余 " + data.expires_in + "s";
             addMetaRow(detailsCard, "SSH 用户", data.ssh.ssh_user);
@@ -231,10 +236,10 @@
             }
             addMetaRow(detailsCard, "挑战 SHA256", data.ssh.data_sha256);
             passLabel.textContent = "GPG SSH 认证子密钥密码";
-            secNote.textContent = "• 仅解锁 SSH 认证子密钥完成本次握手签名，签完立即清除缓存\n• 私钥与 gpg-agent 永不暴露给调用方";
-            approveBtn.textContent = "🔐 验证并授权本次 SSH";
+            secNote.textContent = "• 仅解锁 SSH 认证子密钥完成本次握手签名，签完立即清零缓存\n• 私钥与 gpg-agent 永不暴露给调用方";
+            approveBtn.textContent = "🔐 验证并批条放行";
           } else if (data.kind === "gpg_sign" && data.gpg) {
-            kindBadge.textContent = "✍️ 远程 GPG 签名 · TLS 直连";
+            kindBadge.textContent = "✍️ PiTiao · 远程 GPG 签名";
             titleEl.textContent = "确认 GPG 签名";
             subEl.textContent = "单号 " + data.id + " · 来源 " + data.gpg.requester + " · 剩余 " + data.expires_in + "s";
             addMetaRow(detailsCard, "签名对象", data.gpg.label);
@@ -251,7 +256,7 @@
             passLabel.textContent = "GPG 签名子密钥密码";
             approveBtn.textContent = "✍️ 验证并签署";
           } else if (data.kind === "repo_publish") {
-            kindBadge.textContent = "📦 Arch Repo 签名发布 · TLS 直连";
+            kindBadge.textContent = "📦 PiTiao · Arch Repo 签名发布";
             titleEl.textContent = "确认签名并发布 " + data.packages.length + " 个包";
             subEl.textContent = "单号 " + data.id + " · 来源 " + data.requester + " · 剩余 " + data.expires_in + "s";
             for (const p of data.packages) {
@@ -293,26 +298,27 @@
         approveBtn.disabled = true;
         denyBtn.disabled = true;
         setStatus("info", currentKind === "repo_publish"
-          ? "正在校验 SHA256 → GPG 签名 → repo-add → 同步远端，请稍候…"
+          ? "正在隔离拷贝 → 校验 SHA256 → GPG 签名 → repo-add → 同步远端，请稍候…"
           : currentKind === "ssh_sign"
           ? "正在经 gpg-agent 完成单次 SSH 握手签名并立即清零缓存…"
           : "正在使用 GPG 签署并立即清零缓存…");
 
         try {
+          const payload = JSON.stringify({
+            id: reqId,
+            token: token,
+            init_data: initData,
+            passphrase: passInput.value
+          });
+          passInput.value = "";
           const resp = await fetch("/api/approve", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              id: reqId,
-              token: token,
-              init_data: initData,
-              passphrase: passInput.value
-            })
+            body: payload
           });
-          passInput.value = "";
           const data = await resp.json();
           if (resp.ok && data.status === "approved") {
-            setStatus("ok", "✅ 执行成功\n" + (data.message || ""));
+            setStatus("ok", "✅ 批条已执行\n" + (data.message || ""));
             actionForm.classList.add("hidden");
             if (tg) {
               setTimeout(() => tg.close(), 1500);
@@ -345,7 +351,7 @@
           });
           const data = await resp.json();
           if (resp.ok) {
-            setStatus("err", "❌ 已拒绝本次审批");
+            setStatus("err", "❌ 已拒绝本次批条");
             actionForm.classList.add("hidden");
             if (tg) {
               setTimeout(() => tg.close(), 900);
