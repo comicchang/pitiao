@@ -1,0 +1,157 @@
+<!-- PiTiao (批条): Agents knock at the door; only you hold the red stamp. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="PiTiao architecture overview">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentStamp" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <linearGradient id="trustZone" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0c192c"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowStamp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316"/>
+    </marker>
+    <style>
+      .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .zone { font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; letter-spacing: 1px; }
+      .cardTitle { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f1f5f9; }
+      .cardSub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .mono { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #cbd5e1; }
+      .edge { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+      .stampText { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #ffffff; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1200" height="660" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="658" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header with Vermilion Chop -->
+  <rect x="36" y="26" width="44" height="44" rx="9" fill="url(#accentStamp)"/>
+  <text x="58" y="53" text-anchor="middle" class="stampText">批条</text>
+  <text x="94" y="46" class="title">PiTiao (批条) · End-to-End Trust Boundary &amp; Protocol Flow</text>
+  <text x="94" y="66" class="subtitle">Zero private keys in agents · Direct-HTTPS Telegram Mini App approval slips · Single-shot GPG &amp; SSH_AUTH_SOCK unlock</text>
+
+  <!-- Zone 1: Untrusted Zone -->
+  <rect x="36" y="96" width="320" height="476" rx="14" fill="#111827" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="54" y="122" class="zone" fill="#fbbf24">UNTRUSTED AGENT ZONE (ZERO PRIVATE KEYS)</text>
+
+  <rect x="54" y="140" width="284" height="122" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.2"/>
+  <text x="70" y="166" class="cardTitle">Local Container / AI Agent</text>
+  <text x="70" y="186" class="cardSub">Mounts ONLY gated Unix sockets (no .gnupg)</text>
+  <rect x="70" y="198" width="252" height="22" rx="5" fill="#0f172a"/>
+  <text x="80" y="213" class="mono">SSH_AUTH_SOCK=.../pitiao/ssh-agent.sock</text>
+  <rect x="70" y="226" width="252" height="22" rx="5" fill="#0f172a"/>
+  <text x="80" y="241" class="mono">GATEWAY_SOCKET=.../pitiao/rpc.sock</text>
+
+  <rect x="54" y="282" width="284" height="148" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.2"/>
+  <text x="70" y="308" class="cardTitle">Remote Laptop / Dev Server</text>
+  <text x="70" y="328" class="cardSub">Pure Python 3 stdlib clients (SNI + proxy bypass)</text>
+  <rect x="70" y="340" width="252" height="24" rx="5" fill="#0f172a"/>
+  <text x="80" y="356" class="mono">remote-ssh-agent -- ssh host</text>
+  <rect x="70" y="370" width="252" height="24" rx="5" fill="#0f172a"/>
+  <text x="80" y="386" class="mono">git config gpg.program remote-gpg-sign</text>
+  <text x="70" y="416" class="cardSub">Supports git commit -S, git tag -s, ssh, git push</text>
+
+  <g>
+    <title>AI 想顺手把你私钥拷走？门都没有，连窗缝都焊死了。</title>
+    <rect x="54" y="450" width="284" height="104" rx="10" fill="#1f1218" stroke="#ef4444" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="70" y="476" class="cardTitle" fill="#fca5a5">Blocked at Protocol Layer</text>
+    <text x="70" y="498" class="cardSub">• ADD_IDENTITY / REMOVE_IDENTITY → FAIL (5)</text>
+    <text x="70" y="518" class="cardSub">• Direct S.gpg-agent.ssh access → NEVER mounted</text>
+    <text x="70" y="538" class="cardSub">• Target-host SSH CA setup → NOT required</text>
+  </g>
+
+  <!-- Zone 2: Trusted Keyring Host -->
+  <rect x="404" y="96" width="760" height="476" rx="14" fill="url(#trustZone)" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.8"/>
+  <text x="424" y="122" class="zone" fill="#38bdf8">TRUSTED KEYRING HOST (pitiao · Single Go Binary · Zero 3rd-Party Deps)</text>
+
+  <rect x="424" y="140" width="346" height="252" rx="12" fill="#111827" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="442" y="166" class="cardTitle">PiTiao Core &amp; Policy Engine</text>
+  <text x="442" y="186" class="cardSub">Unix RPC + Private LAN/Tailscale TLS 1.3 RPC (:10444)</text>
+
+  <rect x="442" y="200" width="310" height="38" rx="7" fill="#0f172a" stroke="#1e293b"/>
+  <text x="454" y="216" class="mono" fill="#38bdf8">1. SSH_AUTH_SOCK Parser (RFC 4252 §7)</text>
+  <text x="454" y="231" class="cardSub">Extracts user, service, alg, key fingerprint, SHA-256</text>
+
+  <rect x="442" y="246" width="310" height="38" rx="7" fill="#0f172a" stroke="#1e293b"/>
+  <text x="454" y="262" class="mono" fill="#34d399">2. GPG &amp; Repo TOCTOU Verifier</text>
+  <text x="454" y="277" class="cardSub">Re-hashes approved payload/pkgs before signing</text>
+
+  <rect x="442" y="292" width="310" height="38" rx="7" fill="#0f172a" stroke="#1e293b"/>
+  <text x="454" y="308" class="mono" fill="#fb923c">3. One-Shot Slip State Machine</text>
+  <text x="454" y="323" class="cardSub">256-bit one-time token · 3-strike lock · /lock kill-switch</text>
+
+  <rect x="442" y="338" width="310" height="38" rx="7" fill="#0f172a" stroke="#1e293b"/>
+  <text x="454" y="354" class="mono" fill="#e2e8f0">4. Direct-HTTPS Mini App Server (:9443)</text>
+  <text x="454" y="369" class="cardSub">Verifies Telegram initData HMAC-SHA256 + 5m window</text>
+
+  <!-- GPG Agent Box -->
+  <g>
+    <title>签完一秒钟清空缓存，绝不给下一秒留后门。</title>
+    <rect x="424" y="416" width="720" height="138" rx="12" fill="#0d1f1c" stroke="#34d399" stroke-opacity="0.7" stroke-width="1.5"/>
+    <text x="442" y="442" class="cardTitle" fill="#6ee7b7">Locked GnuPG Keyring &amp; gpg-agent (Host-Only)</text>
+    <text x="442" y="462" class="cardSub">Keys remain encrypted at rest. Passphrase lives only in memory for one signing operation.</text>
+
+    <rect x="442" y="476" width="218" height="62" rx="8" fill="#091513" stroke="#10b981" stroke-opacity="0.45"/>
+    <text x="454" y="496" class="mono" fill="#34d399">[A] SSH Auth Subkey</text>
+    <text x="454" y="514" class="cardSub">PRESET_PASSPHRASE →</text>
+    <text x="454" y="529" class="cardSub">S.gpg-agent.ssh sign</text>
+
+    <rect x="676" y="476" width="218" height="62" rx="8" fill="#091513" stroke="#10b981" stroke-opacity="0.45"/>
+    <text x="688" y="496" class="mono" fill="#34d399">[S] GPG Sign Subkey</text>
+    <text x="688" y="514" class="cardSub">gpg --pinentry-mode</text>
+    <text x="688" y="529" class="cardSub">loopback --passphrase-fd 0</text>
+
+    <rect x="910" y="476" width="218" height="62" rx="8" fill="#091513" stroke="#ef4444" stroke-opacity="0.65"/>
+    <text x="922" y="496" class="mono" fill="#fca5a5">Immediate Cache Wipe</text>
+    <text x="922" y="514" class="cardSub">CLEAR_PASSPHRASE</text>
+    <text x="922" y="529" class="cardSub">--mode=normal &lt;keygrip&gt;</text>
+  </g>
+
+  <!-- Human Operator Box -->
+  <rect x="816" y="140" width="328" height="252" rx="12" fill="#172033" stroke="#ef4444" stroke-opacity="0.7" stroke-width="1.5"/>
+  <text x="834" y="166" class="cardTitle" fill="#fecaca">Human Operator (Telegram 批条)</text>
+  <text x="834" y="186" class="cardSub">Two strictly separated channels:</text>
+
+  <rect x="834" y="202" width="292" height="72" rx="8" fill="#0f172a" stroke="#64748b" stroke-opacity="0.5"/>
+  <text x="846" y="222" class="mono" fill="#fb923c">A. Telegram Bot API (Metadata Only)</text>
+  <text x="846" y="240" class="cardSub">• Approval slip (user, service, SHA-256)</text>
+  <text x="846" y="258" class="cardSub">• Instant [Deny] button &amp; /status /lock</text>
+
+  <rect x="834" y="286" width="292" height="88" rx="8" fill="#1c141d" stroke="#ef4444" stroke-opacity="0.8"/>
+  <text x="846" y="306" class="mono" fill="#fca5a5">B. Telegram Mini App (Direct HTTPS)</text>
+  <text x="846" y="324" class="cardSub">• WebView connects directly to host :9443</text>
+  <text x="846" y="342" class="cardSub">• Passphrase NEVER sent to Telegram servers</text>
+  <text x="846" y="360" class="cardSub">• Strict CSP + zero innerHTML XSS</text>
+
+  <!-- Arrows -->
+  <path d="M 338 202 L 418 202" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arrowCyan)"/>
+  <path d="M 338 352 L 418 290" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arrowCyan)"/>
+  <text x="358" y="192" class="edge" fill="#38bdf8">Unix</text>
+  <text x="352" y="314" class="edge" fill="#38bdf8">TLS 1.3</text>
+
+  <path d="M 770 232 L 810 232" stroke="#f97316" stroke-width="2" fill="none" marker-end="url(#arrowStamp)"/>
+  <path d="M 816 332 L 776 332" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arrowCyan)"/>
+  <path d="M 596 392 L 596 410" stroke="#34d399" stroke-width="2.2" fill="none" marker-end="url(#arrowGreen)"/>
+
+  <!-- Footer Legend -->
+  <rect x="36" y="592" width="1128" height="44" rx="10" fill="#0f172a" stroke="#1e293b"/>
+  <circle cx="60" cy="614" r="5" fill="#38bdf8"/>
+  <text x="74" y="618" class="cardSub">Authenticated TLS / Unix RPC &amp; Direct-HTTPS Mini App</text>
+  <circle cx="430" cy="614" r="5" fill="#f97316"/>
+  <text x="444" y="618" class="cardSub">Telegram Approval Slip (Zero Secrets)</text>
+  <circle cx="744" cy="614" r="5" fill="#34d399"/>
+  <text x="758" y="618" class="cardSub">Single-Shot Subkey Unlock + Immediate Cache Clear</text>
+</svg>

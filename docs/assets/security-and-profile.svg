@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="PiTiao security hardening profile and lifecycle">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accent2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .disclaimer { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .kpiVal { font: 800 26px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #38bdf8; }
+      .kpiValRed { font: 800 26px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #fb7185; }
+      .kpiValGreen { font: 800 26px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #34d399; }
+      .kpiLabel { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #e2e8f0; }
+      .kpiSub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .secTitle { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f1f5f9; }
+      .rowLabel { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #e2e8f0; }
+      .rowBad { font: 500 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #fca5a5; }
+      .rowGood { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #6ee7b7; }
+      .stepNum { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0b1120; }
+      .stepText { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f1f5f9; }
+      .stepSub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1200" height="540" rx="18" fill="url(#bg2)"/>
+  <rect x="1" y="1" width="1198" height="538" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <rect x="36" y="24" width="6" height="42" rx="3" fill="url(#accent2)"/>
+  <text x="54" y="44" class="title">PiTiao (批条) Security Profile · Legacy v1 vs. v2 Production Gateway</text>
+  <text x="54" y="63" class="disclaimer">All flows, invariants, and state transitions below are synthetic architecture &amp; offline test baselines (zero private telemetry).</text>
+
+  <!-- Top 4 KPI Cards -->
+  <rect x="36" y="84" width="268" height="92" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="120" class="kpiValGreen">0 Keys</text>
+  <text x="56" y="142" class="kpiLabel">Stored in Agents / Laptops</text>
+  <text x="56" y="160" class="kpiSub">Private key never leaves keyring host</text>
+
+  <rect x="322" y="84" width="268" height="92" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="342" y="120" class="kpiValRed">0s Cache</text>
+  <text x="342" y="142" class="kpiLabel">Post-Sign Passphrase TTL</text>
+  <text x="342" y="160" class="kpiSub">CLEAR_PASSPHRASE --mode=normal</text>
+
+  <rect x="608" y="84" width="268" height="92" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="628" y="120" class="kpiValGreen">0 Deps</text>
+  <text x="628" y="142" class="kpiLabel">Third-Party Go / Python Libs</text>
+  <text x="628" y="160" class="kpiSub">Pure Go stdlib + Python 3 stdlib</text>
+
+  <rect x="894" y="84" width="270" height="92" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="914" y="120" class="kpiVal">TLS 1.3</text>
+  <text x="914" y="142" class="kpiLabel">HMAC-SHA256 + 3-Strike Lock</text>
+  <text x="914" y="160" class="kpiSub">Direct HTTPS Mini App + Bearer RPC</text>
+
+  <!-- Left Panel -->
+  <rect x="36" y="196" width="584" height="316" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="226" class="secTitle">Threat-Model Upgrade Matrix (v1 → v2)</text>
+
+  <text x="56" y="254" class="kpiSub">SURFACE</text>
+  <text x="210" y="254" class="kpiSub">v1 (LEGACY)</text>
+  <text x="396" y="254" class="kpiSub">PiTiao v2</text>
+  <line x1="56" y1="264" x2="600" y2="264" stroke="#1e293b" stroke-width="1"/>
+
+  <text x="56" y="290" class="rowLabel">Passphrase Path</text>
+  <text x="210" y="290" class="rowBad">Telegram chat text</text>
+  <text x="396" y="290" class="rowGood">Direct HTTPS Mini App</text>
+  <line x1="56" y1="304" x2="600" y2="304" stroke="#1e293b" stroke-opacity="0.6"/>
+
+  <text x="56" y="330" class="rowLabel">SSH Key Access</text>
+  <text x="210" y="330" class="rowBad">Timed global unlock</text>
+  <text x="396" y="330" class="rowGood">Single-sign SSH_AUTH_SOCK</text>
+  <line x1="56" y1="344" x2="600" y2="344" stroke="#1e293b" stroke-opacity="0.6"/>
+
+  <text x="56" y="370" class="rowLabel">Target Server Setup</text>
+  <text x="210" y="370" class="rowBad">SSH CA per host</text>
+  <text x="396" y="370" class="rowGood">Zero server changes</text>
+  <line x1="56" y1="384" x2="600" y2="384" stroke="#1e293b" stroke-opacity="0.6"/>
+
+  <text x="56" y="410" class="rowLabel">Post-Sign Cache</text>
+  <text x="210" y="410" class="rowBad">TTL residue in agent</text>
+  <text x="396" y="410" class="rowGood">Immediate --mode=normal</text>
+  <line x1="56" y1="424" x2="600" y2="424" stroke="#1e293b" stroke-opacity="0.6"/>
+
+  <text x="56" y="450" class="rowLabel">Payload Integrity</text>
+  <text x="210" y="450" class="rowBad">Best-effort command</text>
+  <text x="396" y="450" class="rowGood">TOCTOU SHA-256 lock</text>
+  <line x1="56" y1="464" x2="600" y2="464" stroke="#1e293b" stroke-opacity="0.6"/>
+
+  <text x="56" y="490" class="rowLabel">Git Commit Signing</text>
+  <text x="210" y="490" class="rowBad">Custom wrapper only</text>
+  <text x="396" y="490" class="rowGood">Native git gpg.program</text>
+
+  <!-- Right Panel -->
+  <rect x="640" y="196" width="524" height="316" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="660" y="226" class="secTitle">Single-Shot Approval Slip State Machine</text>
+
+  <line x1="680" y1="256" x2="680" y2="476" stroke="#334155" stroke-width="2"/>
+
+  <circle cx="680" cy="260" r="13" fill="#38bdf8"/>
+  <text x="676" y="264" class="stepNum">1</text>
+  <text x="706" y="258" class="stepText">Agent submits sign slip (SSH challenge or GPG payload)</text>
+  <text x="706" y="275" class="stepSub">PiTiao hashes payload (SHA-256), mints 256-bit one-time token</text>
+
+  <circle cx="680" cy="314" r="13" fill="#f97316"/>
+  <text x="676" y="318" class="stepNum">2</text>
+  <text x="706" y="312" class="stepText">Approval slip pushed to single authorized operator</text>
+  <text x="706" y="329" class="stepSub">Shows requester, SSH user/service or commit summary, SHA-256</text>
+
+  <circle cx="680" cy="368" r="13" fill="#ef4444"/>
+  <text x="676" y="372" class="stepNum">3</text>
+  <text x="706" y="366" class="stepText">Operator stamps Mini App over direct HTTPS</text>
+  <text x="706" y="383" class="stepSub">HMAC-SHA256 initData verified · 5m replay window · max 3 tries</text>
+
+  <circle cx="680" cy="422" r="13" fill="#34d399"/>
+  <text x="676" y="426" class="stepNum">4</text>
+  <text x="706" y="420" class="stepText">TOCTOU re-hash → Single subkey unlock → Sign → Clear cache</text>
+  <text x="706" y="437" class="stepSub">Passphrase wiped; only signature blob returned to waiting agent</text>
+
+  <circle cx="680" cy="476" r="13" fill="#94a3b8"/>
+  <text x="676" y="480" class="stepNum">5</text>
+  <text x="706" y="474" class="stepText">Slip archived in terminal state (approved / denied / timeout / /lock)</text>
+  <text x="706" y="491" class="stepSub">One-time token invalidated; Telegram card updated with final audit</text>
+</svg>

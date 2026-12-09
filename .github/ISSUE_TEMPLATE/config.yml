@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Reporting
+    url: https://github.com/comicchang/pitiao/security/advisories/new
+    about: Report security issues privately instead of opening a public issue.
+  - name: Documentation & Quickstart
+    url: https://github.com/comicchang/pitiao#readme
+    about: Check the README and troubleshooting guide before opening an issue.

@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new capability or security enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem & Motivation
+      description: What workflow or security boundary problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Trust Boundary Impact
+      description: Which component owns this change, and how does it preserve zero-key exposure and zero 3rd-party dependencies?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Offline Acceptance Criteria
+      description: How can this be verified cleanly via `make check` without live secrets or hardware?
+    validations:
+      required: true

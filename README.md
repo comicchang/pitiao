@@ -1,189 +1,227 @@
-# openclaw-secure-gateway
+<p align="center">
+  <img src="docs/assets/pitiao-banner.png" alt="PiTiao Hero Banner" width="100%" />
+</p>
 
-[![CI](https://github.com/comicchang/openclaw-secure-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/comicchang/openclaw-secure-gateway/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">PiTiao · 批条</h1>
 
-**Zero-key-exposure SSH & GPG signing gateway with Telegram Mini App (direct-HTTPS) human-in-the-loop approval.**
+<p align="center">
+  <strong>Human-Approved Signing Slips for AI Agents &amp; Remote Hosts · Zero Private Keys Exposed</strong>
+</p>
 
-Let AI coding agents, containers, or remote developer machines perform SSH logins, `git push`, `git commit -S`, `git tag -s`, and GPG artifact signing **without ever touching your private keys or leaving your `gpg-agent` unlocked** — and without configuring SSH Certificate Authorities on every target server.
+<p align="center">
+  <a href="https://github.com/comicchang/pitiao/actions/workflows/ci.yml"><img src="https://github.com/comicchang/pitiao/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34d399.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Go-1.23%20Stdlib%20Only-38bdf8.svg" alt="Go 1.23 Stdlib" />
+  <img src="https://img.shields.io/badge/Clients-Python%203%20Stdlib-38bdf8.svg" alt="Python 3 Stdlib" />
+  <img src="https://img.shields.io/badge/SSH-Gated%20SSH__AUTH__SOCK-ef4444.svg" alt="Gated SSH_AUTH_SOCK" />
+  <img src="https://img.shields.io/badge/Key%20Cache-0s%20Post--Sign-10b981.svg" alt="Zero Key Cache" />
+</p>
+
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="#visual-architecture--security-profile">Architecture</a> ·
+  <a href="#engineering--security-highlights">Highlights</a> ·
+  <a href="#repository-layout">Layout</a> ·
+  <a href="#quickstart-3-minute-offline-verification">3-Min Quickstart</a> ·
+  <a href="#production-deployment">Deployment</a> ·
+  <a href="#documentation-map">Docs</a>
+</p>
 
 ---
 
-## Architecture
+**PiTiao (批条 — literally "approval slip")** lets AI coding agents, sandboxed containers, and remote laptops run `ssh`, `git push`, `git commit -S`, `git tag -s`, and GPG artifact signing **without ever holding private keys or leaving `gpg-agent` unlocked** — and without deploying SSH Certificate Authorities on target servers.
+
+> **Security & Evidence Discipline**: Passphrases are submitted exclusively from the Telegram Mini App WebView over direct HTTPS to your own gateway host and **never** pass through Telegram bot messages. All diagrams, tests, and example configurations in this repository are 100% synthetic with zero private telemetry or secrets.
+
+---
+
+## Visual Architecture & Security Profile
+
+<p align="center">
+  <img src="docs/assets/architecture-overview.svg" alt="PiTiao architecture overview" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/security-and-profile.svg" alt="PiTiao security hardening profile" width="100%" />
+</p>
+
+---
+
+## Engineering & Security Highlights
+
+| Dimension | Verified Capability | Authoritative Source |
+|---|---|---|
+| **Zero-Key Agents** | Untrusted containers & remote laptops hold zero `.gnupg` or `.ssh` private key material | [`docker-compose.yaml.example`](docker-compose.yaml.example), [`scripts/remote-ssh-agent`](scripts/remote-ssh-agent) |
+| **Direct-HTTPS Slip** | Telegram Mini App verifies `initData` HMAC-SHA256 + 5m anti-replay + exact `user.id` + 256-bit one-time token + 3-strike lock | [`auth.go`](auth.go), [`approval.go`](approval.go), [`web/app.html`](web/app.html) |
+| **Gated `SSH_AUTH_SOCK`** | Parses RFC 4252 §7 & `SSHSIG`, gates every `SIGN_REQUEST (13)`, blocks key mutation (`FAILURE 5`), reuses GPG `[A]` subkey with zero target-server CA changes | [`ssh_agent.go`](ssh_agent.go), [`scripts/remote-ssh-agent`](scripts/remote-ssh-agent) |
+| **Zero Post-Sign Cache** | Immediately runs `CLEAR_PASSPHRASE --mode=normal <keygrip>` after every signature (verified on GPG 2.4+) | [`gpg_sign.go`](gpg_sign.go), [`ssh_agent.go`](ssh_agent.go) |
+| **Native `git commit -S`** | `remote-gpg-sign` acts as `git config gpg.program`, extracts commit/tag summaries, emits `[GNUPG:] SIG_CREATED`, delegates `--verify` to local `gpg` | [`scripts/remote-gpg-sign`](scripts/remote-gpg-sign), [`scripts/test_clients.py`](scripts/test_clients.py) |
+| **TOCTOU Integrity** | Re-hashes approved payloads and optional Arch `.pkg.tar.zst` batches right before signing | [`gpg_sign.go`](gpg_sign.go), [`main_test.go`](main_test.go) |
+| **Zero 3rd-Party Deps** | Pure Go 1.23 stdlib static binary (`CGO_ENABLED=0`) + pure Python 3 stdlib clients | [`go.mod`](go.mod), [`Makefile`](Makefile) |
+| **Offline Guardrails** | Automated sanitization regexes, tracked binary allowlist, SVG XML validation, and markdown link checks | [`scripts/test_repo_guardrails.py`](scripts/test_repo_guardrails.py) |
+
+---
+
+## Repository Layout
+
+Single-binary Go gateway at root with strict trust-boundary separation:
 
 ```text
-Untrusted Agent / Container / Remote Laptop (NO private keys)
-  │
-  ├─ SSH_AUTH_SOCK (local gated unix socket or remote-ssh-agent over LAN/Tailscale TLS 1.3)
-  │    • REQUEST_IDENTITIES (11) ──► returns public key(s) immediately
-  │    • SIGN_REQUEST (13)       ──► pauses until human approves single signature
-  │    • All mutation opcodes    ──► SSH_AGENT_FAILURE (5)
-  │
-  └─ remote-gpg-sign (CLI or `git config gpg.program`)
-       • Sends payload SHA-256 + preview ──► pauses until human approves
-                │
-                ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│                    openclaw-secure-gateway (Trusted Host)               │
-│                                                                         │
-│  1. Sends Telegram approval card (user, service, SHA-256, preview)      │
-│  2. Human opens Telegram Mini App ──► direct HTTPS to gateway (:9443)   │
-│     • Verifies Telegram initData HMAC-SHA256 + 5m anti-replay + user.id │
-│     • Passphrase goes ONLY over direct TLS to your host (NEVER Telegram)│
-│  3. Single-shot unlock via gpg-agent (`PRESET_PASSPHRASE` / loopback)   │
-│     • Signs exact approved payload / SSH challenge (TOCTOU SHA-256 chk) │
-│     • Immediately runs `CLEAR_PASSPHRASE --mode=normal <keygrip>`       │
-│  4. Returns only the signature blob to the waiting agent                │
-└─────────────────────────────────────────────────────────────────────────┘
+.
+├── main.go                     # HTTP/TLS 1.3 RPC, Mini App server, cert hot-reload, bot loop
+├── auth.go                     # Telegram Mini App initData HMAC-SHA256 + anti-replay validator
+├── approval.go                 # One-time token approval slip state machine & 3-strike lockout
+├── ssh_agent.go                # RFC 4252 §7 parser, local gated SSH_AUTH_SOCK, PRESET/CLEAR flow
+├── gpg_sign.go                 # Loopback GPG signer + optional TOCTOU-checked Arch Repo pipeline
+├── telegram.go                 # HTML-escaped Telegram approval slips & operator commands
+├── main_test.go                # Go unit & race-checked approval flow tests
+├── web/app.html                # Embedded Telegram Mini App UI (strict CSP, zero innerHTML XSS)
+├── scripts/
+│   ├── remote-ssh-agent        # Cross-platform gated SSH_AUTH_SOCK proxy (TLS SNI + proxy bypass)
+│   ├── remote-gpg-sign         # Generic GPG signer + native `git config gpg.program` adapter
+│   ├── approve-repo            # Optional Arch Repo sign & publish trigger
+│   ├── test_clients.py         # Real Unix-socket OpenSSH Agent & Git --status-fd protocol tests
+│   └── test_repo_guardrails.py # Sanitization, binary allowlist, SVG XML, and link checks
+├── systemd/pitiao.service      # Hardened systemd --user unit template
+├── docs/assets/                # Hero banner, social preview, and inline architecture/security SVGs
+├── .github/                    # CI workflow, PR template, Issue forms, CODEOWNERS
+├── Dockerfile                  # Multi-stage static Go build + minimal Debian runtime
+├── docker-compose.yaml.example # Untrusted agent container mounting ONLY gated sockets
+├── Makefile                    # Unified offline verification & install targets
+└── .env.example                # Sanitized configuration template (zero real secrets)
 ```
 
-## Security Properties
-
-- **Private keys never leave the trusted host**: Agents and remote machines hold zero `.gnupg` or `.ssh` private key material.
-- **Passphrases never touch Telegram**: Telegram only delivers the approval card and inline WebApp button. The passphrase is submitted directly from the Telegram Mini App WebView over HTTPS to your own host's TLS server.
-- **Strict identity & replay protection**: Every Mini App API call validates Telegram's HMAC-SHA256 `initData`, enforces a 5-minute `auth_date` window, verifies exact `user.id`, requires a per-request 256-bit random token, and locks out after 3 failed passphrase attempts.
-- **No persistent unlock window**: Signing uses GPG's signing subkey (`[S]`) or SSH authentication subkey (`[A]` via `S.gpg-agent.ssh`) for the single approved request and immediately clears the keygrip cache (`CLEAR_PASSPHRASE --mode=normal`), even on GPG 2.4+.
-- **No SSH CA or target-server changes**: Reuses your existing GPG `[A]` SSH key (`S.gpg-agent.ssh`) through a protocol-level `SSH_AUTH_SOCK` signing proxy. Every server that already trusts your SSH public key works out of the box.
-- **Zero third-party Go or Python dependencies**: The gateway binary uses pure Go standard library (`CGO_ENABLED=0`), and all client scripts use pure Python 3 standard library.
-
 ---
 
-## Prerequisites (Trusted Host)
+## Quickstart: 3-Minute Offline Verification
 
-1. **GnuPG with SSH support enabled**:
-   Add to `~/.gnupg/gpg-agent.conf`:
-   ```conf
-   enable-ssh-support
-   allow-preset-passphrase
-   ```
-   Then reload:
-   ```bash
-   gpgconf --reload gpg-agent
-   ```
-2. **Find your subkey ID & keygrips**:
-   ```bash
-   gpg --list-secret-keys --with-keygrip
-   ```
-   - `GPG_SIGN_KEY_ID`: Signing subkey `[S]` ID with trailing `!` (e.g., `0123456789ABCDEF!`)
-   - `GPG_SIGN_KEYGRIP`: 40-char keygrip of the `[S]` subkey
-   - `GPG_SSH_KEYGRIP`: 40-char keygrip of the `[A]` SSH authentication subkey
-3. **A dedicated Telegram Bot** (created via `@BotFather`) and your numeric Telegram User ID.
-   - Use a separate bot token from any other polling bot to avoid `getUpdates` 409 conflicts.
-4. **A valid HTTPS endpoint & TLS certificate** (required by Telegram Mini Apps, e.g., via `acme.sh` / Let's Encrypt).
-
----
-
-## Quick Start (Host `systemd --user`)
+No Telegram bot, TLS certificate, or live GPG keyring is needed to verify the entire repository locally:
 
 ```bash
-git clone https://github.com/comicchang/openclaw-secure-gateway.git
-cd openclaw-secure-gateway
+git clone https://github.com/comicchang/pitiao.git
+cd pitiao
 
-# 1. Build & install binary + client scripts
-go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openclaw-secure-gateway .
-install -m 755 scripts/remote-ssh-agent scripts/remote-gpg-sign scripts/approve-repo ~/.local/bin/
+# Runs: go vet, go test -race, python py_compile, SSH/Git protocol tests, repo guardrails, static build
+make check
+```
 
-# 2. Configure secrets (0600)
-install -d -m 700 ~/.config/openclaw-secure-gateway
-cp .env.example ~/.config/openclaw-secure-gateway/env
-chmod 600 ~/.config/openclaw-secure-gateway/env
-$EDITOR ~/.config/openclaw-secure-gateway/env
+Prepare your local runtime config (kept outside Git; mode `0600`):
 
-# 3. Install & start systemd user unit
+```bash
+install -d -m 700 ~/.config/pitiao
+cp .env.example ~/.config/pitiao/env
+chmod 600 ~/.config/pitiao/env
+```
+
+---
+
+## Production Deployment
+
+### 1. Host Prerequisites (Trusted Keyring Host)
+
+Enable SSH support and preset-passphrase in `~/.gnupg/gpg-agent.conf`:
+
+```conf
+enable-ssh-support
+allow-preset-passphrase
+```
+
+Reload `gpg-agent` and locate your signing (`[S]`) and SSH auth (`[A]`) subkey keygrips:
+
+```bash
+gpgconf --reload gpg-agent
+gpg --list-secret-keys --with-keygrip
+```
+
+### 2. Install & Run via `systemd --user`
+
+```bash
+make install
 install -d ~/.config/systemd/user
-cp systemd/openclaw-secure-gateway.service ~/.config/systemd/user/
+cp systemd/pitiao.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now openclaw-secure-gateway.service
-systemctl --user status openclaw-secure-gateway.service
+systemctl --user enable --now pitiao.service
+
+# Health check over local Unix RPC socket
+curl --unix-socket "$XDG_RUNTIME_DIR/pitiao/rpc.sock" http://localhost/healthz
 ```
 
-Verify health:
-```bash
-curl --unix-socket "$XDG_RUNTIME_DIR/openclaw-secure-gateway/rpc.sock" http://localhost/healthz
-```
+### 3. Local Agent / Container Usage
 
----
-
-## Usage
-
-### 1. Local Container / Same-Host Agent
-
-Point the agent to the gateway's gated Unix sockets (see [`docker-compose.yaml.example`](docker-compose.yaml.example)):
+Mount **only** the gated runtime socket directory (never `~/.gnupg` or real `S.gpg-agent.ssh`; see [`docker-compose.yaml.example`](docker-compose.yaml.example)):
 
 ```bash
-export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/openclaw-secure-gateway/ssh-agent.sock"
-ssh-add -L          # Lists your GPG [A] public key immediately (no prompt)
-ssh user@server     # Sends Telegram Mini App approval card for this single login
+export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/pitiao/ssh-agent.sock"
+ssh-add -L          # Lists your GPG [A] public key immediately
+ssh user@server     # Sends Telegram Mini App approval slip for this single login
 ```
 
-### 2. Remote Machines (LAN / Tailscale)
+### 4. Remote Laptop / Dev Host Usage (LAN / Tailscale TLS 1.3)
 
-On the gateway host, enable TLS 1.3 RPC on private interfaces only (never expose `10444` to the public Internet):
+On the gateway host, bind `RPC_TCP_LISTEN_ADDR` strictly to private interfaces (never the public Internet):
+
 ```env
 RPC_TCP_LISTEN_ADDR=192.168.1.10:10444,100.64.0.10:10444
 RPC_SHARED_TOKEN=<output of `openssl rand -hex 32`>
 ```
 
-On any remote laptop or server (macOS / Linux), create `~/.config/openclaw-secure-gateway/client.env` (`chmod 600`):
+On the remote machine (macOS / Linux), create `~/.config/pitiao/client.env` (`chmod 600`):
+
 ```env
 GATEWAY_URL=https://sign.example.com:10444
-# Optional: connect directly to a LAN/Tailscale IP while verifying TLS SNI for sign.example.com
 GATEWAY_HOST=192.168.1.10
 GATEWAY_TOKEN=<same RPC_SHARED_TOKEN>
 ```
 
-#### Gated SSH & `git push`
+Use immediately — zero private keys on the laptop:
+
 ```bash
-# List available public keys from the gateway
+# List public keys served by PiTiao
 remote-ssh-agent --list
 
-# One-shot gated SSH or git push
+# One-shot gated SSH login or git push
 remote-ssh-agent -- ssh user@server hostname
 remote-ssh-agent -- git push origin main
 
-# Or run as a local SSH_AUTH_SOCK proxy
-remote-ssh-agent --socket /tmp/gw-ssh.sock
-```
-
-#### Gated `git commit -S` & `git tag -s`
-```bash
+# Native signed Git commits & tags without local GPG private keys
 git config --global gpg.program /path/to/remote-gpg-sign
-git commit -S -m "Signed without local private keys"
+git commit -S -m "Signed remotely via PiTiao"
 git tag -s v2.0.0 -m "Release v2.0.0"
-```
-Read-only GPG operations (`--verify`, `--list-keys`, `--version`) are automatically passed through to local `gpg`, so `git log --show-signature` continues to work.
 
-#### Generic GPG Artifact Signing
-```bash
+# Generic GPG detached signature
 remote-gpg-sign --mode detach-armor --label release.tar.gz --reason "Release v2.0" \
   --in release.tar.gz --out release.tar.gz.asc
 ```
 
-### 3. Optional Arch Linux Package Repository Pipeline
-
-If `REPO_INCOMING_DIR` and `REPO_ROOT` are configured, the gateway can also watch incoming `.pkg.tar.zst` builds (waiting for `.syncthing.*` temp files to settle) and push a Telegram Mini App approval card that verifies every package's SHA-256 against TOCTOU tampering, signs packages and `repo-add` DBs, and optionally runs `rclone sync`. Trigger manually anytime via `approve-repo` or `/publish` in Telegram.
-
----
-
-## Telegram Bot Commands
+### 5. Telegram Bot Commands
 
 | Command | Action |
 |---|---|
-| `/status` | Show active pending approval count (and queued Arch packages if enabled) |
-| `/publish` | Trigger Arch Repo signing approval card (when `REPO_INCOMING_DIR` is configured) |
-| `/lock` | Emergency kill-switch: cancel all pending requests and reload `gpg-agent` |
+| `/status` | Report pending approval slips (and queued Arch packages if enabled) |
+| `/publish` | Trigger Arch Linux package repository signing & publishing (optional pipeline) |
+| `/lock` | Emergency kill-switch: cancel all pending slips and reload `gpg-agent` |
 
 ---
 
-## Development & Tests
+## Documentation Map
 
-```bash
-go vet ./...
-go test -v -race ./...
-python3 -m py_compile scripts/remote-ssh-agent scripts/remote-gpg-sign scripts/approve-repo
-python3 scripts/test_clients.py -v
-```
+- **Chinese README**: [`README.zh-CN.md`](README.zh-CN.md)
+- **Security Policy & Trust Boundaries**: [`SECURITY.md`](SECURITY.md)
+- **Contributing & Dev Workflow**: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- **Changelog**: [`CHANGELOG.md`](CHANGELOG.md)
+- **Roadmap**: [`ROADMAP.md`](ROADMAP.md)
+- **Code of Conduct**: [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
+- **Configuration Reference**: [`.env.example`](.env.example)
 
-## License
+---
 
-[MIT](LICENSE)
+## License & Security Disclaimer
+
+Released under the [MIT License](LICENSE).
+
+This software is provided "as is" without warranty of any kind. Operators are solely responsible for securing their trusted keyring host, TLS certificates, private RPC network exposure, and Telegram operator credentials. Never expose `RPC_TCP_LISTEN_ADDR` to untrusted networks and never mount raw `.gnupg` directories into untrusted agent containers.
+
+<!-- Handing private keys to an AI agent is like giving house keys to a husky that just learned how door handles work. PiTiao exists so it politely rings the doorbell instead. -->

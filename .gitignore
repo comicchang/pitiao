@@ -1,14 +1,78 @@
-# Built binary
-/openclaw-secure-gateway
+# ==============================================================================
+# PiTiao (批条) — Self-Contained .gitignore (zero global-ignore deps)
+# ==============================================================================
 
-# Local secrets & runtime state
+# 1. Local Secrets, Env, Configs, State & Runtime Locks
+/.envs/
 .env
+.env.*
+!.env.example
 client.env
 *.key
 *.pem
-*.bak
+*.cer
+*.crt
+*.p12
+*.token
+*.pid
+*.sock
 
-# Python / OS artifacts
+# 2. Language Virtualenv, Bytecode & Test/Lint Caches
+.venv/
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.out
+
+# 3. Native / Go Build Outputs
+/pitiao
+/openclaw-secure-gateway
+/bin/
+/build/
+/dist/
+*.test
+*.out
+*.o
+*.so
+*.dylib
+*.exe
+
+# 4. Large Binaries, Archives & Datasets
+*.tar.gz
+*.tar.zst
+*.zip
+*.db
+*.sqlite*
+*.bin
+
+# 5. Narrow Runtime Logs & Private Snapshots
+/local/
+/work/
+*.log
+
+# 6. Temp Files, Backups, OS & Editor Junk
+*.tmp
+*.bak
+*.orig
+*.swp
+*~
 .DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 7. Local Agent & Tooling Overlays
+/.drafts/
+.agents/
+.claude/
+.codex/
+.dotai/
+.omp/
+.omo/
+.serena/
+.memsearch/
+.code-review-graph/

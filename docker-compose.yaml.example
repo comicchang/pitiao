@@ -1,8 +1,7 @@
-# Example: running an untrusted AI Agent container alongside a host-side openclaw-secure-gateway.
+# Example: running an untrusted AI Agent container alongside a host-side PiTiao (批条) gateway.
 #
 # Recommended topology:
-#   - Run openclaw-secure-gateway on the trusted host (via systemd user service) where your
-#     locked ~/.gnupg keyring lives.
+#   - Run pitiao on the trusted host (via systemd user service) where your locked ~/.gnupg lives.
 #   - Mount ONLY the gated runtime sockets into the untrusted agent container.
 #   - NEVER mount ~/.gnupg, ~/.ssh, or the real S.gpg-agent.ssh socket into the agent container.
 
@@ -11,12 +10,12 @@ services:
     image: alpine:latest
     command: ["sleep", "infinity"]
     environment:
-      # Points ssh/git directly to the host gateway's gated SSH_AUTH_SOCK proxy.
-      SSH_AUTH_SOCK: /run/openclaw-gw/ssh-agent.sock
-      # Points remote-gpg-sign to the host gateway's local Unix RPC socket.
-      GATEWAY_SOCKET: /run/openclaw-gw/rpc.sock
+      # Points ssh/git directly to PiTiao's gated SSH_AUTH_SOCK proxy.
+      SSH_AUTH_SOCK: /run/pitiao/ssh-agent.sock
+      # Points remote-gpg-sign to PiTiao's local Unix RPC socket.
+      GATEWAY_SOCKET: /run/pitiao/rpc.sock
     volumes:
-      - /run/user/1000/openclaw-secure-gateway:/run/openclaw-gw
+      - /run/user/1000/pitiao:/run/pitiao
       - ./scripts/remote-gpg-sign:/usr/local/bin/remote-gpg-sign:ro
       - ./scripts/remote-ssh-agent:/usr/local/bin/remote-ssh-agent:ro
     read_only: true

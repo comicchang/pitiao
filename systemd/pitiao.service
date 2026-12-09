@@ -1,12 +1,12 @@
 [Unit]
-Description=OpenClaw Secure Gateway (Telegram Mini App Gated SSH Agent & GPG Signer)
+Description=PiTiao (批条) — Telegram Mini App Gated SSH Agent & GPG Signing Gateway
 After=network-online.target gpg-agent.socket gpg-agent-ssh.socket
 Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=%h/.config/openclaw-secure-gateway/env
-ExecStart=%h/.local/bin/openclaw-secure-gateway
+EnvironmentFile=%h/.config/pitiao/env
+ExecStart=%h/.local/bin/pitiao
 Restart=on-failure
 RestartSec=3
 UMask=0077

@@ -117,10 +117,10 @@ func loadConfig() (*Config, error) {
 		WebListenAddr:       envOr("WEB_LISTEN_ADDR", ":9443"),
 		TLSCertFile:         tlsCert,
 		TLSKeyFile:          tlsKey,
-		RPCSocketPath:       envOr("RPC_SOCKET_PATH", filepath.Join(runtimeDir, "openclaw-secure-gateway/rpc.sock")),
+		RPCSocketPath:       envOr("RPC_SOCKET_PATH", filepath.Join(runtimeDir, "pitiao/rpc.sock")),
 		RPCTCPListenAddr:    strings.TrimSpace(os.Getenv("RPC_TCP_LISTEN_ADDR")),
 		RPCSharedToken:      strings.TrimSpace(os.Getenv("RPC_SHARED_TOKEN")),
-		SSHAgentProxySocket: envOr("SSH_AGENT_PROXY_SOCKET", filepath.Join(runtimeDir, "openclaw-secure-gateway/ssh-agent.sock")),
+		SSHAgentProxySocket: envOr("SSH_AGENT_PROXY_SOCKET", filepath.Join(runtimeDir, "pitiao/ssh-agent.sock")),
 		UpstreamSSHAuthSock: strings.TrimSpace(os.Getenv("UPSTREAM_SSH_AUTH_SOCK")),
 		GPGSignKeyID:        strings.TrimSpace(os.Getenv("GPG_SIGN_KEY_ID")),
 		GPGSignKeygrip:      strings.TrimSpace(os.Getenv("GPG_SIGN_KEYGRIP")),
@@ -933,7 +933,7 @@ func (s *gatewayServer) handleTelegramUpdate(upd tgUpdate) {
 				extra = fmt.Sprintf("\n待签包数: <code>%d</code>", len(pkgs))
 			}
 			_ = s.tg.sendText(fmt.Sprintf(
-				"<b>🛡️ openclaw-secure-gateway 状态</b>\n待审批请求: <code>%d</code>%s",
+				"<b>🛡️ PiTiao (批条) 状态</b>\n待审批请求: <code>%d</code>%s",
 				s.mgr.pendingCount(), extra,
 			))
 		case strings.HasPrefix(text, "/publish"):

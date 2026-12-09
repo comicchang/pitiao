@@ -1,3 +1,3 @@
-module github.com/comicchang/openclaw-secure-gateway
+module github.com/comicchang/pitiao
 
-go 1.24
+go 1.23

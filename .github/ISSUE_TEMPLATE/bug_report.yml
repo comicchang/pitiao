@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in PiTiao (批条)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Gateway Core (Go)
+        - Gated SSH_AUTH_SOCK Proxy
+        - GPG / Git Signing (remote-gpg-sign)
+        - Telegram Mini App (web/app.html)
+        - Arch Repo Pipeline
+        - Packaging / Docs / CI
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Concise description of what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Include OS, Go/Python/GnuPG versions, and minimal sanitized steps.
+    validations:
+      required: true
+  - type: checkboxes
+    id: sanitization
+    attributes:
+      label: Privacy & Secret Redaction
+      options:
+        - label: I have removed all real tokens, passphrases, GPG keygrips, personal domains, and private IP addresses from logs.
+          required: true
