@@ -127,7 +127,8 @@ type approvalReq struct {
 
 	mu        sync.Mutex
 	state     string
-	messageID int64
+	messageID   int64
+	dmMessageID int64
 	attempts  int
 	resultMsg string
 	signature string // base64 for ssh_sign / binary detach, or UTF-8 text for armored/clearsign
@@ -217,6 +218,25 @@ func (m *approvalManager) get(id string) (*approvalReq, bool) {
 	return r, ok
 }
 
+func (m *approvalManager) findActiveDirectRepo(sig string) (*approvalReq, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	now := time.Now()
+	for _, r := range m.requests {
+		if r.Kind != kindRepoPublish || r.Requester != "direct-web" {
+			continue
+		}
+		r.mu.Lock()
+		st := r.state
+		fin := r.finalized
+		r.mu.Unlock()
+		if !fin && st == statePending && r.Deadline.Sub(now) > 30*time.Second && repoBatchDigest(r.Packages) == sig {
+			return r, true
+		}
+	}
+	return nil, false
+}
+
 func (m *approvalManager) hasPendingRepoSignature(sig string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -287,6 +307,21 @@ func (r *approvalReq) setMessageID(id int64) (alreadyFinalized bool, state strin
 	st := r.state
 	r.mu.Unlock()
 	return fin, st
+}
+
+func (r *approvalReq) setDMMessageID(id int64) (alreadyFinalized bool, state string) {
+	r.mu.Lock()
+	r.dmMessageID = id
+	fin := r.finalized
+	st := r.state
+	r.mu.Unlock()
+	return fin, st
+}
+
+func (r *approvalReq) getDMMessageID() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.dmMessageID
 }
 
 // beginExecution transitions pending -> running and returns an isolated deep copy

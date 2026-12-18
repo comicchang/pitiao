@@ -696,3 +696,181 @@ exit 0
 		t.Fatalf("expected incoming original to be removed after successful publish")
 	}
 }
+
+func TestDedupeIncomingPackagesKeepsNewest(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "demo-pkg-0.4.2409-1-x86_64.pkg.tar.zst")
+	newPath := filepath.Join(dir, "demo-pkg-0.4.2410-1-x86_64.pkg.tar.zst")
+	otherPath := filepath.Join(dir, "other-pkg-1.0-1-any.pkg.tar.zst")
+	for _, p := range []string{oldPath, newPath, otherPath} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pkgs := []pkgSpec{
+		{Filename: filepath.Base(oldPath), Path: oldPath, PkgName: "demo-pkg", PkgVer: "0.4.2409-1", Arch: "x86_64"},
+		{Filename: filepath.Base(newPath), Path: newPath, PkgName: "demo-pkg", PkgVer: "0.4.2410-1", Arch: "x86_64"},
+		{Filename: filepath.Base(otherPath), Path: otherPath, PkgName: "other-pkg", PkgVer: "1.0-1", Arch: "any"},
+	}
+	kept, dropped := dedupeIncomingPackages(pkgs)
+	if len(kept) != 2 || len(dropped) != 1 {
+		t.Fatalf("expected 2 kept / 1 dropped, got %d / %d", len(kept), len(dropped))
+	}
+	if dropped[0].PkgVer != "0.4.2409-1" {
+		t.Fatalf("expected 0.4.2409-1 dropped, got %s", dropped[0].PkgVer)
+	}
+	if kept[0].PkgVer != "0.4.2410-1" && kept[1].PkgVer != "0.4.2410-1" {
+		t.Fatalf("expected 0.4.2410-1 kept, got %+v", kept)
+	}
+}
+
+func TestGroupCardUsesStartDeepLinkAndThreadID(t *testing.T) {
+	var captured map[string]any
+	mockTG := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 99}})
+	}))
+	defer mockTG.Close()
+
+	tg := newTGClient("123:TEST", -1009999999, 777, "https://sign.example.com:9443")
+	tg.baseURL = mockTG.URL + "/bot123:TEST"
+	tg.threadID = 7
+	tg.botUsername = "example_pitiao_bot"
+
+	req := newApprovalReq("req123", "tok456", kindRepoPublish, "tester", time.Now().Add(time.Minute))
+	msgID, err := tg.sendApprovalCard(req)
+	if err != nil || msgID != 99 {
+		t.Fatalf("sendApprovalCard failed: msgID=%d err=%v", msgID, err)
+	}
+	if captured["message_thread_id"] != float64(7) {
+		t.Fatalf("expected message_thread_id=7, got %v", captured["message_thread_id"])
+	}
+	rm := captured["reply_markup"].(map[string]any)
+	kb := rm["inline_keyboard"].([]any)
+	firstBtn := kb[0].([]any)[0].(map[string]any)
+	if _, hasWebApp := firstBtn["web_app"]; hasWebApp {
+		t.Fatalf("group chat card must not use web_app button (Telegram BUTTON_TYPE_INVALID)")
+	}
+	if firstBtn["url"] != "https://sign.example.com:9443/app?id=req123&t=tok456" {
+		t.Fatalf("unexpected group direct approval url: %v", firstBtn["url"])
+	}
+}
+
+func TestRepoPublishVerifiesPassphraseSyncThenRunsAsync(t *testing.T) {
+	cfg := &Config{
+		BotToken:        "123:TEST",
+		AllowedChatID:   -1009999999,
+		AllowedUserID:   42,
+		PublicBaseURL:   "https://sign.example.com:9443",
+		RPCSharedToken:  "tok",
+		ApprovalTimeout: 60,
+	}
+	srv := newGatewayServer(cfg, nil)
+	published := make(chan string, 1)
+	srv.verifyPassFn = func(_ context.Context, _ *Config, pass string) error {
+		if pass != "good-pass" {
+			return errInvalidPassphrase
+		}
+		return nil
+	}
+	srv.publishFn = func(_ context.Context, _ *Config, _ []pkgSpec, pass string, _ func(func() error) error) (string, error) {
+		published <- pass
+		return "published 1 pkg", nil
+	}
+	req := newApprovalReq("repo-123456789012", "tok-abc", kindRepoPublish, "tester", time.Now().Add(time.Minute))
+	srv.mgr.add(req)
+
+	webSrv := httptest.NewServer(srv.webHandler())
+	defer webSrv.Close()
+
+	// Wrong passphrase must fail synchronously with 401 retryable
+	badBody, _ := json.Marshal(map[string]any{"id": req.ID, "token": req.Token, "passphrase": "wrong"})
+	resp1, err := http.Post(webSrv.URL+"/api/approve", "application/json", bytes.NewReader(badBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad passphrase, got %d", resp1.StatusCode)
+	}
+
+	// Correct passphrase returns 200 immediately and finalizes asynchronously
+	goodBody, _ := json.Marshal(map[string]any{"id": req.ID, "token": req.Token, "passphrase": "good-pass"})
+	resp2, err := http.Post(webSrv.URL+"/api/approve", "application/json", bytes.NewReader(goodBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for good passphrase, got %d", resp2.StatusCode)
+	}
+	select {
+	case gotPass := <-published:
+		if gotPass != "good-pass" {
+			t.Fatalf("unexpected passphrase passed to publishFn: %q", gotPass)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async publishFn")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _, _, _, _ := req.snapshot()
+		if st == stateApproved {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st, _, _, _, _ := req.snapshot()
+	t.Fatalf("expected req state=%s, got %s", stateApproved, st)
+}
+
+func TestDirectRepoOpenEndpoint(t *testing.T) {
+	inDir := t.TempDir()
+	repoDir := t.TempDir()
+	cfg := &Config{
+		BotToken:        "123:TEST",
+		AllowedChatID:   -1009999999,
+		AllowedUserID:   42,
+		PublicBaseURL:   "https://sign.example.com:9443",
+		RPCSharedToken:  "tok",
+		ApprovalTimeout: 300,
+		RepoIncomingDir: inDir,
+		RepoRoot:        repoDir,
+		RepoEntryKey:    "secret-entry-key-123",
+	}
+	srv := newGatewayServer(cfg, nil)
+	webSrv := httptest.NewServer(srv.webHandler())
+	defer webSrv.Close()
+
+	// Missing/wrong key -> 404 on GET /repo, 403 on POST /api/repo/open
+	r1, err := http.Get(webSrv.URL + "/repo?k=wrong")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for bad /repo key, got %d", r1.StatusCode)
+	}
+
+	r2, err := http.Get(webSrv.URL + "/repo?k=secret-entry-key-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid /repo key, got %d", r2.StatusCode)
+	}
+
+	// Empty incoming dir -> 200 {empty: true}
+	openBody, _ := json.Marshal(map[string]any{"key": "secret-entry-key-123"})
+	r3, err := http.Post(webSrv.URL+"/api/repo/open", "application/json", bytes.NewReader(openBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var emptyResp map[string]any
+	_ = json.NewDecoder(r3.Body).Decode(&emptyResp)
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusOK || emptyResp["empty"] != true {
+		t.Fatalf("expected empty=true, got status=%d body=%v", r3.StatusCode, emptyResp)
+	}
+}

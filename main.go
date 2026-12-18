@@ -38,6 +38,7 @@ const (
 type Config struct {
 	BotToken            string
 	AllowedChatID       int64
+	MessageThreadID     int64
 	AllowedUserID       int64
 	PublicBaseURL       string
 	WebListenAddr       string
@@ -58,6 +59,7 @@ type Config struct {
 	RcloneRemote        string
 	WatchIncoming       bool
 	WatchStableSec      int
+	RepoEntryKey        string
 }
 
 func envOr(k, def string) string {
@@ -132,6 +134,12 @@ func loadConfig() (*Config, error) {
 	if err != nil || userID <= 0 {
 		return nil, errors.New("TELEGRAM_USER_ID must be a positive Telegram user ID")
 	}
+	var threadID int64
+	if rawTid := strings.TrimSpace(os.Getenv("TELEGRAM_MESSAGE_THREAD_ID")); rawTid != "" {
+		if v, err := strconv.ParseInt(rawTid, 10, 64); err == nil && v > 0 {
+			threadID = v
+		}
+	}
 	publicBase := strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL"))
 	if !strings.HasPrefix(publicBase, "https://") {
 		return nil, errors.New("PUBLIC_BASE_URL must be an https:// URL (required by Telegram Mini Apps)")
@@ -167,6 +175,7 @@ func loadConfig() (*Config, error) {
 	return &Config{
 		BotToken:            botToken,
 		AllowedChatID:       chatID,
+		MessageThreadID:     threadID,
 		AllowedUserID:       userID,
 		PublicBaseURL:       publicBase,
 		WebListenAddr:       envOr("WEB_LISTEN_ADDR", ":9443"),
@@ -187,6 +196,7 @@ func loadConfig() (*Config, error) {
 		RcloneRemote:        strings.TrimSpace(os.Getenv("RCLONE_REMOTE")),
 		WatchIncoming:       envOr("WATCH_INCOMING", "false") == "true",
 		WatchStableSec:      envIntOr("WATCH_STABLE_SECONDS", 15),
+		RepoEntryKey:        strings.TrimSpace(os.Getenv("REPO_ENTRY_KEY")),
 	}, nil
 }
 
@@ -272,8 +282,12 @@ type gatewayServer struct {
 	sshSignFn    func(ctx context.Context, cfg *Config, spec *sshSignSpec, passphrase string) (string, error)
 	gpgSignFn    func(ctx context.Context, cfg *Config, spec *gpgSignSpec, passphrase string) (string, error)
 	publishFn    func(ctx context.Context, cfg *Config, pkgs []pkgSpec, passphrase string, withSignLock func(func() error) error) (string, error)
+	verifyPassFn func(ctx context.Context, cfg *Config, passphrase string) error
 	sshIDsFn     func(cfg *Config) ([]sshIdentity, error)
 	reloadFn     func(ctx context.Context) error
+	directMu     sync.Mutex
+	directFails  int
+	directLockTo time.Time
 }
 
 func newGatewayServer(cfg *Config, tg *tgClient) *gatewayServer {
@@ -283,7 +297,8 @@ func newGatewayServer(cfg *Config, tg *tgClient) *gatewayServer {
 		tg:        tg,
 		sshSignFn: signSSHViaGPGAgent,
 		gpgSignFn: signPayloadGPG,
-		publishFn: signAndPublishRepo,
+		publishFn:    signAndPublishRepo,
+		verifyPassFn: verifyGPGPassphrase,
 		sshIDsFn:  fetchSSHIdentities,
 		reloadFn:  reloadGPGAgent,
 	}
@@ -302,7 +317,7 @@ func (s *gatewayServer) scheduleTimeout(req *approvalReq) {
 			return
 		case <-timer.C:
 			if req.expireIfPending("approval timed out") {
-				s.tg.updateCardStatus(req, "⏱️ 批条已超时失效")
+				s.tg.updateCardStatusWithMarkup(req, "⏱️ 批条已超时失效", retryMarkup(req.ID))
 				log.Printf("request expired id=%s kind=%s", req.ID, req.Kind)
 			}
 		}
@@ -520,6 +535,70 @@ func (s *gatewayServer) createRepoRequest(requester string, timeoutSec int) (*ap
 	return req, nil
 }
 
+func (s *gatewayServer) openDirectRepoRequest() (*approvalReq, bool, error) {
+	if s.cfg.RepoIncomingDir == "" || s.cfg.RepoRoot == "" {
+		return nil, false, errors.New("repo pipeline not configured (set REPO_INCOMING_DIR and REPO_ROOT)")
+	}
+	pkgs, err := scanIncomingPackages(s.cfg.RepoIncomingDir)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(pkgs) == 0 {
+		return nil, true, nil
+	}
+	sig := repoBatchDigest(pkgs)
+	if existing, ok := s.mgr.findActiveDirectRepo(sig); ok {
+		return existing, false, nil
+	}
+	timeoutSec := s.cfg.ApprovalTimeout
+	if timeoutSec <= 0 {
+		timeoutSec = 300
+	}
+	if timeoutSec > 1800 {
+		timeoutSec = 1800
+	}
+	id, err := randomToken(9)
+	if err != nil {
+		return nil, false, err
+	}
+	tok, err := randomToken(32)
+	if err != nil {
+		return nil, false, err
+	}
+	req := newApprovalReq("repo-"+id, tok, kindRepoPublish, "direct-web", time.Now().Add(time.Duration(timeoutSec)*time.Second))
+	req.Packages = pkgs
+	if err := s.mgr.add(req); err != nil {
+		return nil, false, err
+	}
+	s.scheduleTimeout(req)
+	log.Printf("opened direct-web repo_publish request id=%s pkgs=%d", req.ID, len(pkgs))
+	return req, false, nil
+}
+
+func (s *gatewayServer) checkDirectLocked() (bool, int) {
+	s.directMu.Lock()
+	defer s.directMu.Unlock()
+	if rem := time.Until(s.directLockTo); rem > 0 {
+		return true, int(rem.Seconds()) + 1
+	}
+	return false, 0
+}
+
+func (s *gatewayServer) recordDirectPassResult(ok bool) {
+	s.directMu.Lock()
+	defer s.directMu.Unlock()
+	if ok {
+		s.directFails = 0
+		s.directLockTo = time.Time{}
+		return
+	}
+	s.directFails++
+	if s.directFails >= 5 {
+		s.directLockTo = time.Now().Add(10 * time.Minute)
+		s.directFails = 0
+	}
+}
+
 func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
@@ -539,8 +618,12 @@ func (s *gatewayServer) verifyWebAuth(req *approvalReq, token, initData string) 
 	if req == nil || !constantTimeEqual(req.Token, token) {
 		return errors.New("invalid request or token")
 	}
-	if _, err := verifyTelegramInitData(initData, s.cfg.BotToken, s.cfg.AllowedUserID, time.Now()); err != nil {
-		return err
+	// initData is optional: when opened as a plain URL (not Mini App),
+	// Telegram does not provide initData. The request token is sufficient.
+	if strings.TrimSpace(initData) != "" {
+		if _, err := verifyTelegramInitData(initData, s.cfg.BotToken, s.cfg.AllowedUserID, time.Now()); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -552,7 +635,7 @@ func (s *gatewayServer) handlePassphraseError(w http.ResponseWriter, req *approv
 			if newlyLocked {
 				s.tg.updateCardStatus(req, "🔒 密码连续错误已达上限，批条自动作废")
 			} else if expiredNow {
-				s.tg.updateCardStatus(req, "⏱️ 批条已超时失效")
+				s.tg.updateCardStatusWithMarkup(req, "⏱️ 批条已超时失效", retryMarkup(req.ID))
 			}
 			msg := "密码错误次数过多或批条已终结，本单已作废"
 			if expiredNow {
@@ -591,14 +674,95 @@ func (s *gatewayServer) webHandler() http.Handler {
 		}
 		id := r.URL.Query().Get("id")
 		tok := r.URL.Query().Get("t")
-		req, ok := s.mgr.get(id)
-		if !ok || !constantTimeEqual(req.Token, tok) {
+		// When opened via t.me startapp, query params are absent but the
+		// page reads them from initDataUnsafe.start_param client-side.
+		// Only 404 when explicit id/t are present but wrong (bad token).
+		if id != "" || tok != "" {
+			req, ok := s.mgr.get(id)
+			if !ok || !constantTimeEqual(req.Token, tok) {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(appHTML)
+	})
+
+	mux.HandleFunc("/repo", func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+		setSecurityHeaders(w)
+		if r.Method != http.MethodGet || s.cfg.RepoEntryKey == "" {
+			http.NotFound(w, r)
+			return
+		}
+		k := r.URL.Query().Get("k")
+		if !constantTimeEqual(s.cfg.RepoEntryKey, k) {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(appHTML)
+	})
+
+	mux.HandleFunc("/api/repo/open", func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+		setSecurityHeaders(w)
+		if s.cfg.RepoEntryKey == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeJSONResp(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		var body struct {
+			Key string `json:"key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSONResp(w, http.StatusBadRequest, map[string]any{"error": "bad json"})
+			return
+		}
+		if !constantTimeEqual(s.cfg.RepoEntryKey, body.Key) {
+			writeJSONResp(w, http.StatusForbidden, map[string]any{"error": "invalid entry key"})
+			return
+		}
+		if locked, waitSec := s.checkDirectLocked(); locked {
+			writeJSONResp(w, http.StatusTooManyRequests, map[string]any{
+				"error": fmt.Sprintf("密码连续错误过多，直开入口已临时冷却，请 %d 秒后重试", waitSec),
+			})
+			return
+		}
+		req, empty, err := s.openDirectRepoRequest()
+		if err != nil {
+			writeJSONResp(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if empty {
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"empty":   true,
+				"message": "arch-pkg-incoming 当前没有待签名的包（可能已完成发布）。",
+			})
+			return
+		}
+		state, msg, _, _, _ := req.snapshot()
+		expiresIn := int(time.Until(req.Deadline).Seconds())
+		if expiresIn < 0 {
+			expiresIn = 0
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"empty":      false,
+			"id":         req.ID,
+			"token":      req.Token,
+			"kind":       req.Kind,
+			"state":      state,
+			"message":    msg,
+			"requester":  req.Requester,
+			"expires_in": expiresIn,
+			"packages":   req.Packages,
+		})
 	})
 
 	mux.HandleFunc("/api/request", func(w http.ResponseWriter, r *http.Request) {
@@ -676,19 +840,18 @@ func (s *gatewayServer) webHandler() http.Handler {
 		snap, expiredNow, err := req.beginExecution()
 		if err != nil {
 			if expiredNow {
-				s.tg.updateCardStatus(req, "⏱️ 批条已超时失效")
+				s.tg.updateCardStatusWithMarkup(req, "⏱️ 批条已超时失效", retryMarkup(req.ID))
 			}
 			writeJSONResp(w, http.StatusConflict, map[string]any{"error": err.Error()})
 			return
 		}
-		defer snap.wipe()
 
 		if body.Passphrase == "" {
 			rem, locked, newlyLocked, expiredNow := req.recordBadPassword()
 			if newlyLocked {
 				s.tg.updateCardStatus(req, "🔒 密码连续错误已达上限，批条自动作废")
 			} else if expiredNow {
-				s.tg.updateCardStatus(req, "⏱️ 批条已超时失效")
+				s.tg.updateCardStatusWithMarkup(req, "⏱️ 批条已超时失效", retryMarkup(req.ID))
 			}
 			writeJSONResp(w, http.StatusBadRequest, map[string]any{
 				"error":     fmt.Sprintf("密码不能为空（剩余 %d 次机会）", rem),
@@ -699,14 +862,6 @@ func (s *gatewayServer) webHandler() http.Handler {
 
 		pass := body.Passphrase
 		body.Passphrase = ""
-
-		var (
-			resultStr  string
-			signErr    error
-			okMsg      string
-			cardNotice string
-			failPrefix string
-		)
 		withSignLock := func(fn func() error) error {
 			s.signMu.Lock()
 			defer s.signMu.Unlock()
@@ -716,6 +871,87 @@ func (s *gatewayServer) webHandler() http.Handler {
 			return fn()
 		}
 
+		if req.Kind == kindRepoPublish {
+			if s.verifyPassFn != nil {
+				verifyErr := withSignLock(func() error {
+					return s.verifyPassFn(req.ctx, s.cfg, pass)
+				})
+				if verifyErr != nil {
+					if req.Requester == "direct-web" && errors.Is(verifyErr, errInvalidPassphrase) {
+						s.recordDirectPassResult(false)
+					}
+					pass = ""
+					snap.wipe()
+					if errors.Is(verifyErr, context.Canceled) {
+						writeJSONResp(w, http.StatusConflict, map[string]any{"error": "批条已中止或作废", "retryable": false})
+						return
+					}
+					s.handlePassphraseError(w, req, verifyErr, "GPG 密码验证失败")
+					return
+				}
+			}
+			if req.Requester == "direct-web" {
+				s.recordDirectPassResult(true)
+			}
+			_, _, _, _, cardMsgID := req.snapshot()
+			if cardMsgID > 0 {
+				s.tg.updateCardStatus(req, "⏳ 密码验证通过，正在后台签名并发布…")
+			}
+			go func(p string, sn *execSnapshot, hasCard bool) {
+				defer sn.wipe()
+				s.repoMu.Lock()
+				resultStr, signErr := s.publishFn(req.ctx, s.cfg, sn.Pkgs, p, withSignLock)
+				s.repoMu.Unlock()
+				p = ""
+				if signErr != nil {
+					if errors.Is(signErr, context.Canceled) {
+						req.finalize(stateFailed, "批条已中止或作废", "")
+						if hasCard {
+							s.tg.updateCardStatus(req, "❌ 批条已中止或作废")
+						} else {
+							_ = s.tg.sendText("📦 <b>PiTiao · Arch Repo</b>\n❌ 批条已中止或作废")
+						}
+						return
+					}
+					log.Printf("发布失败: %v", signErr)
+					req.finalize(stateFailed, signErr.Error(), "")
+					notice := "❌ " + html.EscapeString("发布失败: "+signErr.Error())
+					if hasCard {
+						s.tg.updateCardStatus(req, notice)
+					} else {
+						_ = s.tg.sendText("📦 <b>PiTiao · Arch Repo</b>\n" + notice)
+					}
+					return
+				}
+				cardNotice := "✅ " + html.EscapeString(resultStr) + "\n🔒 GPG 签名缓存已清零"
+				if !req.finalize(stateApproved, resultStr, "") {
+					if hasCard {
+						s.tg.updateCardStatus(req, "❌ 批条在签名期间已被拒绝、锁定或超时作废")
+					}
+					return
+				}
+				if hasCard {
+					s.tg.updateCardStatus(req, cardNotice)
+				} else {
+					_ = s.tg.sendText("📦 <b>PiTiao · Arch Repo 发布完成</b>\n" + cardNotice)
+				}
+			}(pass, snap, cardMsgID > 0)
+			pass = ""
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"status":  stateApproved,
+				"message": "密码验证通过，正在后台签名发布，可以关闭此页面",
+			})
+			return
+		}
+
+		defer snap.wipe()
+		var (
+			resultStr  string
+			signErr    error
+			okMsg      string
+			cardNotice string
+			failPrefix string
+		)
 		switch req.Kind {
 		case kindSSHSign:
 			signErr = withSignLock(func() error {
@@ -735,14 +971,6 @@ func (s *gatewayServer) webHandler() http.Handler {
 			okMsg = fmt.Sprintf("已批条签署 %s (%s)", snap.GPG.Label, snap.GPG.Mode)
 			cardNotice = "✅ " + html.EscapeString(okMsg) + "\n🔒 GPG 签名缓存已清零"
 			failPrefix = "GPG 签名失败"
-		case kindRepoPublish:
-			s.repoMu.Lock()
-			resultStr, signErr = s.publishFn(req.ctx, s.cfg, snap.Pkgs, pass, withSignLock)
-			s.repoMu.Unlock()
-			okMsg = resultStr
-			resultStr = ""
-			cardNotice = "✅ " + html.EscapeString(okMsg) + "\n🔒 GPG 签名缓存已清零"
-			failPrefix = "发布失败"
 		default:
 			signErr = errors.New("unsupported request kind")
 			failPrefix = "不支持的请求类型"
@@ -802,6 +1030,12 @@ func (s *gatewayServer) webHandler() http.Handler {
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(appHTML)
+			return
+		}
 		http.NotFound(w, r)
 	})
 	return mux
@@ -1065,35 +1299,85 @@ func (s *gatewayServer) watchIncomingLoop(ctx context.Context) {
 	}
 }
 
+func (s *gatewayServer) isAllowedChat(chatID int64) bool {
+	return chatID == s.cfg.AllowedChatID || (s.cfg.AllowedUserID > 0 && chatID == s.cfg.AllowedUserID)
+}
+
 func (s *gatewayServer) handleTelegramUpdate(upd tgUpdate) {
 	if cb := upd.CallbackQuery; cb != nil {
-		if cb.Message == nil || cb.Message.Chat.ID != s.cfg.AllowedChatID || cb.From.ID != s.cfg.AllowedUserID {
+		if cb.Message == nil || !s.isAllowedChat(cb.Message.Chat.ID) || cb.From.ID != s.cfg.AllowedUserID {
 			s.tg.answerCallback(cb.ID, "未授权的操作者", true)
 			return
 		}
 		action, reqID, ok := strings.Cut(cb.Data, ":")
-		if !ok || action != "deny" {
+		if !ok {
 			s.tg.answerCallback(cb.ID, "无效操作", false)
 			return
 		}
-		req, exists := s.mgr.get(reqID)
-		if !exists {
-			s.tg.answerCallback(cb.ID, "批条单不存在或已过期", false)
-			return
+		switch action {
+		case "deny":
+			req, exists := s.mgr.get(reqID)
+			if !exists {
+				s.tg.answerCallback(cb.ID, "批条单不存在或已过期", false)
+				return
+			}
+			if req.finalize(stateDenied, "denied via Telegram button", "") {
+				s.tg.updateCardStatus(req, "❌ 已拒绝")
+			}
+			s.tg.answerCallback(cb.ID, "❌ 已拒绝", false)
+		case "retry":
+			s.tg.answerCallback(cb.ID, "🔄 正在重新发起签批...", false)
+			go func() {
+				if newReq, err := s.createRepoRequest("telegram:retry:"+reqID, s.cfg.ApprovalTimeout); err != nil {
+					log.Printf("retry createRepoRequest failed: %v", err)
+					_ = s.tg.sendText("🔄 重试失败: " + html.EscapeString(err.Error()))
+				} else {
+					log.Printf("retry created new request id=%s (from %s)", newReq.ID, reqID)
+				}
+			}()
+		default:
+			s.tg.answerCallback(cb.ID, "无效操作", false)
 		}
-		if req.finalize(stateDenied, "denied via Telegram button", "") {
-			s.tg.updateCardStatus(req, "❌ 已拒绝")
-		}
-		s.tg.answerCallback(cb.ID, "❌ 已拒绝", false)
 	}
 
 	if msg := upd.Message; msg != nil {
-		if msg.Chat.ID != s.cfg.AllowedChatID || msg.From.ID != s.cfg.AllowedUserID {
+		isAnonAdmin := msg.SenderChat != nil && msg.SenderChat.ID == s.cfg.AllowedChatID && msg.Chat.ID == s.cfg.AllowedChatID
+		if !s.isAllowedChat(msg.Chat.ID) || (msg.From.ID != s.cfg.AllowedUserID && !isAnonAdmin) {
 			return
 		}
 		text := strings.TrimSpace(msg.Text)
-		switch {
-		case strings.HasPrefix(text, "/status"):
+		fields := strings.Fields(text)
+		if len(fields) == 0 {
+			return
+		}
+		cmd := fields[0]
+		if idx := strings.Index(cmd, "@"); idx > 0 {
+			cmd = cmd[:idx]
+		}
+		switch cmd {
+		case "/start":
+			// Handle group->DM deep link: /start req_<id>
+			if msg.Chat.ID == s.cfg.AllowedUserID && len(fields) >= 2 && strings.HasPrefix(fields[1], "req_") {
+				reqID := strings.TrimPrefix(fields[1], "req_")
+				req, exists := s.mgr.get(reqID)
+				if !exists {
+					_ = s.tg.sendTextTo(msg.Chat.ID, 0, "ℹ️ 该批条单不存在或已过期。")
+					return
+				}
+				st, _, _, _, _ := req.snapshot()
+				if st != statePending {
+					_ = s.tg.sendTextTo(msg.Chat.ID, 0, fmt.Sprintf("ℹ️ 批条单 <code>%s</code> 当前状态为 <code>%s</code>，无需再审批。", html.EscapeString(reqID), html.EscapeString(st)))
+					return
+				}
+				if dmID, err := s.tg.sendDMWebAppCard(req); err != nil {
+					log.Printf("sendDMWebAppCard(%s) failed: %v", reqID, err)
+				} else if dmID > 0 {
+					if fin, curState := req.setDMMessageID(dmID); fin {
+						s.tg.updateCardStatus(req, "ℹ️ 已结束: "+html.EscapeString(curState))
+					}
+				}
+			}
+		case "/status":
 			extra := ""
 			if s.cfg.RepoIncomingDir != "" {
 				pkgs, _ := scanIncomingPackages(s.cfg.RepoIncomingDir)
@@ -1103,13 +1387,13 @@ func (s *gatewayServer) handleTelegramUpdate(upd tgUpdate) {
 				"<b>🛡️ PiTiao (批条) 状态</b>\n待审批批条: <code>%d</code>%s",
 				s.mgr.pendingCount(), extra,
 			))
-		case strings.HasPrefix(text, "/publish"):
+		case "/publish":
 			go func() {
 				if _, err := s.createRepoRequest("telegram:/publish", s.cfg.ApprovalTimeout); err != nil {
 					_ = s.tg.sendText("ℹ️ " + html.EscapeString(err.Error()))
 				}
 			}()
-		case strings.HasPrefix(text, "/lock"):
+		case "/lock":
 			cancelled := s.mgr.cancelAllPending("locked by operator")
 			for _, req := range cancelled {
 				s.tg.updateCardStatus(req, "🔒 管理员执行 /lock，已中止")
@@ -1123,6 +1407,8 @@ func (s *gatewayServer) handleTelegramUpdate(upd tgUpdate) {
 			} else {
 				_ = s.tg.sendText(fmt.Sprintf("🔒 已锁定 GPG agent 并作废 <code>%d</code> 个待审批批条", len(cancelled)))
 			}
+		default:
+			// Ignore commands belonging to other bots in shared groups.
 		}
 	}
 }
@@ -1139,6 +1425,14 @@ func main() {
 	}
 
 	tg := newTGClient(cfg.BotToken, cfg.AllowedChatID, cfg.AllowedUserID, cfg.PublicBaseURL)
+	tg.threadID = cfg.MessageThreadID
+	if tg.isGroupChat() {
+		if uname := tg.fetchBotUsername(); uname != "" {
+			log.Printf("Group chat mode enabled (chat=%d thread=%d bot=@%s)", cfg.AllowedChatID, cfg.MessageThreadID, uname)
+		} else {
+			log.Printf("warn: group chat mode enabled but failed to resolve bot username via getMe")
+		}
+	}
 	srv := newGatewayServer(cfg, tg)
 
 	if err := ensurePrivateDir(filepath.Dir(cfg.RPCSocketPath)); err != nil {
@@ -1244,7 +1538,21 @@ func main() {
 		go srv.watchIncomingLoop(rootCtx)
 	}
 
-	log.Printf("Telegram polling started (allowed_user=%d chat=%d)", cfg.AllowedUserID, cfg.AllowedChatID)
+	// Acquire a file lock on the bot token to prevent two processes
+	// from competing on getUpdates (which steals callbacks from each other).
+	botLockPath := filepath.Join(os.TempDir(), "pitiao-bot-"+func() string { b := sha256.Sum256([]byte(cfg.BotToken)); return fmt.Sprintf("%x", b[:8]) }()+".lock")
+	botLockFile, err := os.OpenFile(botLockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		log.Fatalf("cannot open bot lock file %s: %v", botLockPath, err)
+	}
+	defer botLockFile.Close()
+	// flock(2) between two different processes: second one gets EWOULDBLOCK.
+	// (Within one process two fds can both hold flock, but we only need
+	// cross-process exclusion here.)
+	if err := syscall.Flock(int(botLockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		log.Fatalf("another process is already polling this bot (lock %s held) — refusing to start", botLockPath)
+	}
+	log.Printf("Telegram polling started (allowed_user=%d chat=%d, lock=%s)", cfg.AllowedUserID, cfg.AllowedChatID, botLockPath)
 	offset := int64(0)
 	for rootCtx.Err() == nil {
 		updates, nextOffset, err := tg.getUpdates(rootCtx, offset)

@@ -155,8 +155,18 @@
         tg.expand();
       }
       const params = new URLSearchParams(window.location.search);
-      const reqId = params.get("id") || "";
-      const token = params.get("t") || "";
+      let reqId = params.get("id") || "";
+      let token = params.get("t") || "";
+      const repoKey = params.get("k") || "";
+      // When opened via t.me/<bot>?startapp=req_<id>_<token>, read from initDataUnsafe.start_param
+      if ((!reqId || !token) && tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) {
+        const sp = tg.initDataUnsafe.start_param;
+        const m = sp.match(/^req_((?:repo|ssh|gpg)-[A-Za-z0-9_-]{12})_(.+)$/);
+        if (m) {
+          reqId = m[1];
+          token = m[2];
+        }
+      }
       const initData = tg ? (tg.initData || "") : "";
       if (window.history && window.history.replaceState && window.location.search) {
         try { window.history.replaceState(null, "", window.location.pathname); } catch (_) {}
@@ -202,22 +212,46 @@
       }
 
       async function loadRequest() {
-        if (!reqId || !token) {
-          titleEl.textContent = "无效链接";
-          subEl.textContent = "缺少批条单编号或一次性令牌。";
-          return;
-        }
         try {
-          const resp = await fetch("/api/request", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: reqId, token: token, init_data: initData })
-          });
-          const data = await resp.json();
-          if (!resp.ok) {
-            titleEl.textContent = "无法打开批条单";
-            subEl.textContent = data.error || ("HTTP " + resp.status);
-            return;
+          let resp;
+          let data;
+          if ((!reqId || !token) && repoKey) {
+            resp = await fetch("/api/repo/open", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ key: repoKey })
+            });
+            data = await resp.json();
+            if (!resp.ok) {
+              titleEl.textContent = "无法打开签名页";
+              subEl.textContent = data.error || ("HTTP " + resp.status);
+              return;
+            }
+            if (data.empty) {
+              kindBadge.textContent = "📦 PiTiao · Arch Repo 发布";
+              titleEl.textContent = "当前没有待签名的包";
+              subEl.textContent = data.message || "arch-pkg-incoming 目录为空。";
+              return;
+            }
+            reqId = data.id || "";
+            token = data.token || "";
+          } else {
+            if (!reqId || !token) {
+              titleEl.textContent = "无效链接";
+              subEl.textContent = "缺少批条单编号或一次性令牌。";
+              return;
+            }
+            resp = await fetch("/api/request", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: reqId, token: token, init_data: initData })
+            });
+            data = await resp.json();
+            if (!resp.ok) {
+              titleEl.textContent = "无法打开批条单";
+              subEl.textContent = data.error || ("HTTP " + resp.status);
+              return;
+            }
           }
           currentKind = data.kind;
           detailsCard.textContent = "";
@@ -297,11 +331,7 @@
         }
         approveBtn.disabled = true;
         denyBtn.disabled = true;
-        setStatus("info", currentKind === "repo_publish"
-          ? "正在隔离拷贝 → 校验 SHA256 → GPG 签名 → repo-add → 同步远端，请稍候…"
-          : currentKind === "ssh_sign"
-          ? "正在经 gpg-agent 完成单次 SSH 握手签名并立即清零缓存…"
-          : "正在使用 GPG 签署并立即清零缓存…");
+        setStatus("info", "正在验证密码…");
 
         try {
           const payload = JSON.stringify({
@@ -318,10 +348,10 @@
           });
           const data = await resp.json();
           if (resp.ok && data.status === "approved") {
-            setStatus("ok", "✅ 批条已执行\n" + (data.message || ""));
+            setStatus("ok", "✅ " + (data.message || "批条已执行"));
             actionForm.classList.add("hidden");
             if (tg) {
-              setTimeout(() => tg.close(), 1500);
+              setTimeout(() => tg.close(), 800);
             }
           } else {
             setStatus("err", "❌ " + (data.error || ("HTTP " + resp.status)));

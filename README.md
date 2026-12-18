@@ -209,6 +209,9 @@ remote-gpg-sign --mode detach-armor --label SHA256SUMS --reason "Release v2.0" \
 
 ## Documentation Map
 
+- [`docs/repo-signing-ops.md`](docs/repo-signing-ops.md) — Arch Repo signing architecture, 1-click `/repo` direct-open flow, sync passphrase verification + async publish state machine, and troubleshooting runbook.
+
+
 - **Chinese README**: [`README.zh-CN.md`](README.zh-CN.md)
 - **Security Policy & Trust Boundaries**: [`SECURITY.md`](SECURITY.md)
 - **Contributing & Dev Workflow**: [`CONTRIBUTING.md`](CONTRIBUTING.md)

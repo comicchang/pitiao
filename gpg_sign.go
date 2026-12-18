@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,6 +106,54 @@ func clearOrReloadGPG(ctx context.Context, keygrip string) error {
 // signPayloadGPG clears any cached signing key first (preventing wrong-passphrase fail-open),
 // signs the exact SHA-256-verified payload via loopback passphrase-fd 0, and verifies
 // post-sign cache clearance before releasing the signature.
+func verifyGPGPassphrase(ctx context.Context, cfg *Config, passphrase string) error {
+	if err := clearOrReloadGPG(ctx, cfg.GPGSignKeygrip); err != nil {
+		return fmt.Errorf("pre-verify cache clear failed: %w", err)
+	}
+	tmpDir, err := os.MkdirTemp("", "pitiao-gpgverify-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	_ = os.Chmod(tmpDir, 0o700)
+
+	inPath := filepath.Join(tmpDir, "probe")
+	outPath := filepath.Join(tmpDir, "probe.sig")
+	if err := os.WriteFile(inPath, []byte("pitiao-passphrase-check\n"), 0o600); err != nil {
+		return err
+	}
+
+	args := []string{
+		"--batch", "--yes", "--no-tty",
+		"--pinentry-mode", "loopback",
+		"--passphrase-fd", "0",
+		"--detach-sign", "--no-armor",
+	}
+	if cfg.GPGSignKeyID != "" {
+		args = append(args, "-u", cfg.GPGSignKeyID)
+	}
+	args = append(args, "--output", outPath, "--", inPath)
+
+	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "gpg", args...)
+	cmd.Env = gpgCLocaleEnv()
+	cmd.Stdin = strings.NewReader(passphrase + "\n")
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	runErr := cmd.Run()
+	_ = clearOrReloadGPG(context.Background(), cfg.GPGSignKeygrip)
+	if runErr != nil {
+		out := strings.TrimSpace(buf.String())
+		if isBadPassphraseOutput(out) {
+			return errInvalidPassphrase
+		}
+		return fmt.Errorf("gpg passphrase verify failed: %s", out)
+	}
+	return nil
+}
+
 func signPayloadGPG(ctx context.Context, cfg *Config, spec *gpgSignSpec, passphrase string) (string, error) {
 	if spec == nil || len(spec.Payload) == 0 {
 		return "", errors.New("empty signing payload")
@@ -303,7 +352,87 @@ func scanIncomingPackages(incomingDir string) ([]pkgSpec, error) {
 		})
 	}
 	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].Filename < pkgs[j].Filename })
-	return pkgs, nil
+	kept, dropped := dedupeIncomingPackages(pkgs)
+	for _, old := range dropped {
+		if err := os.Remove(old.Path); err != nil && !os.IsNotExist(err) {
+			log.Printf("warn: failed to remove superseded incoming package %s: %v", old.Filename, err)
+		} else {
+			_ = os.Remove(old.Path + ".sig")
+			log.Printf("auto-pruned superseded incoming package: %s (%s %s)", old.Filename, old.PkgName, old.PkgVer)
+		}
+	}
+	return kept, nil
+}
+
+func compareArchPkgVer(a, b string) int {
+	if a == b {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "vercmp", a, b).Output()
+	if err == nil {
+		s := strings.TrimSpace(string(out))
+		if strings.HasPrefix(s, "-") {
+			return -1
+		}
+		if s == "0" {
+			return 0
+		}
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	return 1
+}
+
+func isNewerPkgSpec(candidate, current pkgSpec) bool {
+	if cmp := compareArchPkgVer(candidate.PkgVer, current.PkgVer); cmp != 0 {
+		return cmp > 0
+	}
+	ci, cerr := os.Stat(candidate.Path)
+	ui, uerr := os.Stat(current.Path)
+	if cerr == nil && uerr == nil && !ci.ModTime().Equal(ui.ModTime()) {
+		return ci.ModTime().After(ui.ModTime())
+	}
+	return candidate.Filename > current.Filename
+}
+
+// dedupeIncomingPackages resolves duplicate (pkgname, target-arch) entries in incoming
+// by keeping the newest package version and returning older duplicates for cleanup.
+func dedupeIncomingPackages(pkgs []pkgSpec) (kept []pkgSpec, dropped []pkgSpec) {
+	bestIdx := make(map[string]int, len(pkgs)*2)
+	superseded := make([]bool, len(pkgs))
+
+	for i, p := range pkgs {
+		targets := []string{p.Arch}
+		if p.Arch == "any" {
+			targets = []string{"x86_64", "aarch64"}
+		}
+		for _, ta := range targets {
+			key := p.PkgName + "\x00" + ta
+			if prev, ok := bestIdx[key]; ok {
+				if isNewerPkgSpec(p, pkgs[prev]) {
+					superseded[prev] = true
+					bestIdx[key] = i
+				} else {
+					superseded[i] = true
+				}
+			} else {
+				bestIdx[key] = i
+			}
+		}
+	}
+
+	for i, p := range pkgs {
+		if superseded[i] {
+			dropped = append(dropped, p)
+		} else {
+			kept = append(kept, p)
+		}
+	}
+	return kept, dropped
 }
 
 func repoBatchDigest(pkgs []pkgSpec) string {

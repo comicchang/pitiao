@@ -207,6 +207,9 @@ remote-gpg-sign --mode detach-armor --label SHA256SUMS --reason "Release v2.0" \
 
 ## 文档导航
 
+- [`docs/repo-signing-ops.md`](docs/repo-signing-ops.md) — Arch Repo 签名发布设计方案、`/repo` 一键直开入口、同步验密+异步发布状态机与运维排障手册。
+
+
 - **English README**：[`README.md`](README.md)
 - **安全策略与信任边界**：[`SECURITY.md`](SECURITY.md)
 - **贡献指南与离线开发**：[`CONTRIBUTING.md`](CONTRIBUTING.md)

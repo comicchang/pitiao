@@ -38,10 +38,13 @@ type tgCallbackQuery struct {
 }
 
 type tgMessage struct {
-	MessageID int64  `json:"message_id"`
-	Text      string `json:"text"`
-	From      tgUser `json:"from"`
-	Chat      struct {
+	MessageID  int64  `json:"message_id"`
+	Text       string `json:"text"`
+	From       tgUser `json:"from"`
+	SenderChat *struct {
+		ID int64 `json:"id"`
+	} `json:"sender_chat,omitempty"`
+	Chat struct {
 		ID int64 `json:"id"`
 	} `json:"chat"`
 }
@@ -54,13 +57,15 @@ type tgSendResp struct {
 }
 
 type tgClient struct {
-	token      string
-	baseURL    string
-	chatID     int64
-	userID     int64
-	publicBase string
-	pollHTTP   *http.Client
-	apiHTTP    *http.Client
+	token       string
+	baseURL     string
+	chatID      int64
+	threadID    int64
+	userID      int64
+	publicBase  string
+	botUsername string
+	pollHTTP    *http.Client
+	apiHTTP     *http.Client
 }
 
 func newTGClient(token string, chatID, userID int64, publicBase string) *tgClient {
@@ -73,6 +78,33 @@ func newTGClient(token string, chatID, userID int64, publicBase string) *tgClien
 		pollHTTP:   &http.Client{Timeout: 35 * time.Second},
 		apiHTTP:    &http.Client{Timeout: 15 * time.Second},
 	}
+}
+
+func (c *tgClient) fetchBotUsername() string {
+	if c == nil {
+		return ""
+	}
+	if c.botUsername != "" {
+		return c.botUsername
+	}
+	raw, err := c.postJSON("/getMe", map[string]any{})
+	if err != nil {
+		return ""
+	}
+	var parsed struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Username string `json:"username"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil && parsed.OK && parsed.Result.Username != "" {
+		c.botUsername = parsed.Result.Username
+	}
+	return c.botUsername
+}
+
+func (c *tgClient) isGroupChat() bool {
+	return c != nil && c.chatID < 0
 }
 
 // sanitizeError strips *url.Error URLs and redacts the bot token so credentials
@@ -177,15 +209,75 @@ func (c *tgClient) sendApprovalCard(req *approvalReq) (int64, error) {
 	status := fmt.Sprintf("⏳ 请在 %d 秒内点击下方按钮批条（密码直连宿主机 HTTPS，不经 Telegram Bot）", ttlSec)
 	btnLabel := "🔓 打开批条页（输入 GPG 密码）"
 
+	var openBtn map[string]any
+	if c.isGroupChat() {
+		// Telegram Bot API forbids web_app inline buttons in group chats (BUTTON_TYPE_INVALID).
+		// Open the HTTPS approval URL directly (zero DM jump, no BotFather Main Mini App required).
+		openBtn = map[string]any{
+			"text": btnLabel,
+			"url":  c.miniAppURL(req),
+		}
+	} else {
+		openBtn = map[string]any{
+			"text":    btnLabel,
+			"web_app": map[string]any{"url": c.miniAppURL(req)},
+		}
+	}
+	rows := []any{}
+	if openBtn != nil {
+		rows = append(rows, []any{openBtn})
+	}
+	rows = append(rows, []any{
+		map[string]any{
+			"text":          "❌ 拒绝",
+			"callback_data": "deny:" + req.ID,
+		},
+	})
 	payload := map[string]any{
 		"chat_id":    c.chatID,
+		"parse_mode": "HTML",
+		"text":       formatRequestHTML(req, status),
+		"reply_markup": map[string]any{
+			"inline_keyboard": rows,
+		},
+	}
+	if c.isGroupChat() && c.threadID > 0 {
+		payload["message_thread_id"] = c.threadID
+	}
+	raw, err := c.postJSON("/sendMessage", payload)
+	if err != nil {
+		return 0, err
+	}
+	var parsed tgSendResp
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return 0, c.sanitizeError("sendMessage", err)
+	}
+	if !parsed.OK || parsed.Result.MessageID == 0 {
+		return 0, errors.New("telegram sendMessage returned invalid message_id")
+	}
+	return parsed.Result.MessageID, nil
+}
+
+// sendDMWebAppCard sends a private-chat message with a genuine Telegram Mini App web_app button
+// (used when the primary approval card was posted in a group chat).
+func (c *tgClient) sendDMWebAppCard(req *approvalReq) (int64, error) {
+	if c == nil || c.userID <= 0 {
+		return 0, nil
+	}
+	ttlSec := int(time.Until(req.Deadline).Seconds())
+	if ttlSec < 0 {
+		ttlSec = 0
+	}
+	status := fmt.Sprintf("⏳ 请在 %d 秒内点击下方按钮打开 Mini App（密码直连宿主机 HTTPS）", ttlSec)
+	payload := map[string]any{
+		"chat_id":    c.userID,
 		"parse_mode": "HTML",
 		"text":       formatRequestHTML(req, status),
 		"reply_markup": map[string]any{
 			"inline_keyboard": []any{
 				[]any{
 					map[string]any{
-						"text":    btnLabel,
+						"text":    "🔓 打开批条页（输入 GPG 密码）",
 						"web_app": map[string]any{"url": c.miniAppURL(req)},
 					},
 				},
@@ -207,37 +299,78 @@ func (c *tgClient) sendApprovalCard(req *approvalReq) (int64, error) {
 		return 0, c.sanitizeError("sendMessage", err)
 	}
 	if !parsed.OK || parsed.Result.MessageID == 0 {
-		return 0, errors.New("telegram sendMessage returned invalid message_id")
+		return 0, errors.New("telegram sendMessage (DM) returned invalid message_id")
 	}
 	return parsed.Result.MessageID, nil
 }
 
 func (c *tgClient) updateCardStatus(req *approvalReq, statusLine string) {
+	c.updateCardStatusWithMarkup(req, statusLine, nil)
+}
+
+func (c *tgClient) updateCardStatusWithMarkup(req *approvalReq, statusLine string, markup map[string]any) {
 	if c == nil {
 		return
 	}
 	_, _, _, _, msgID := req.snapshot()
-	if msgID <= 0 {
-		return
+	if msgID > 0 {
+		payload := map[string]any{
+			"chat_id":    c.chatID,
+			"message_id": msgID,
+			"parse_mode": "HTML",
+			"text":       formatRequestHTML(req, statusLine),
+		}
+		if markup != nil {
+			payload["reply_markup"] = markup
+		}
+		_, _ = c.postJSON("/editMessageText", payload)
 	}
-	_, _ = c.postJSON("/editMessageText", map[string]any{
-		"chat_id":    c.chatID,
-		"message_id": msgID,
+	if c.isGroupChat() && c.userID > 0 {
+		if dmID := req.getDMMessageID(); dmID > 0 {
+			payload := map[string]any{
+				"chat_id":    c.userID,
+				"message_id": dmID,
+				"parse_mode": "HTML",
+				"text":       formatRequestHTML(req, statusLine),
+			}
+			if markup != nil {
+				payload["reply_markup"] = markup
+			}
+			_, _ = c.postJSON("/editMessageText", payload)
+		}
+	}
+}
+
+// retryMarkup returns an inline keyboard with a single "retry" button.
+func retryMarkup(reqID string) map[string]any {
+	return map[string]any{
+		"inline_keyboard": [][]any{{
+			map[string]any{"text": "🔄 重试", "callback_data": "retry:" + reqID},
+		}},
+	}
+}
+
+func (c *tgClient) sendTextTo(chatID, threadID int64, htmlText string) error {
+	if c == nil {
+		return nil
+	}
+	payload := map[string]any{
+		"chat_id":    chatID,
 		"parse_mode": "HTML",
-		"text":       formatRequestHTML(req, statusLine),
-	})
+		"text":       htmlText,
+	}
+	if chatID < 0 && threadID > 0 {
+		payload["message_thread_id"] = threadID
+	}
+	_, err := c.postJSON("/sendMessage", payload)
+	return err
 }
 
 func (c *tgClient) sendText(htmlText string) error {
 	if c == nil {
 		return nil
 	}
-	_, err := c.postJSON("/sendMessage", map[string]any{
-		"chat_id":    c.chatID,
-		"parse_mode": "HTML",
-		"text":       htmlText,
-	})
-	return err
+	return c.sendTextTo(c.chatID, c.threadID, htmlText)
 }
 
 func (c *tgClient) answerCallback(cbID, text string, alert bool) {
